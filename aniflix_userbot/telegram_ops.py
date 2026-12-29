@@ -72,7 +72,14 @@ async def collect_bot_messages(
                         break
                     page.append(message)
                     sender = getattr(message, "from_user", None)
-                    if sender and int(sender.id) == int(bot_user_id) and not getattr(message, "outgoing", False):
+                    sender_id = int(sender.id) if sender and getattr(sender, "id", None) is not None else None
+                    incoming = not bool(getattr(message, "outgoing", False))
+                    # In private bot chats, a bot may forward/copy media from a channel.
+                    # Such messages can have sender_chat (or no from_user), so filtering
+                    # strictly by from_user == bot_user_id silently drops the files.
+                    same_bot = sender_id == int(bot_user_id)
+                    forwarded_channel_post = getattr(message, "sender_chat", None) is not None
+                    if incoming and (same_bot or forwarded_channel_post or message_has_media(message)):
                         found[message_id] = message
                 if reached_boundary or len(page) < 100 or not page:
                     break
