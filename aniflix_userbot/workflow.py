@@ -10,6 +10,7 @@ from .telegram_ops import (
     click_generate_button,
     collect_bot_messages,
     find_first_new_url,
+    find_generated_shareable_url,
     latest_message_id,
     message_has_media,
     resolve_bot,
@@ -33,6 +34,13 @@ class AutomationWorkflow:
         self.lock = asyncio.Lock()
         self.manual_file_queue: asyncio.Queue[Any] | None = None
 
+    def finish_manual_files(self) -> bool:
+        """Stop collecting forwarded files when the owner sends /done."""
+        if self.manual_file_queue is None:
+            return False
+        self.manual_file_queue.put_nowait(None)
+        return True
+
     def add_manual_media(self, message: Any) -> bool:
         """Queue a media message the owner manually forwarded to Saved Messages."""
         if self.manual_file_queue is None or not message_has_media(message):
@@ -41,33 +49,21 @@ class AutomationWorkflow:
         return True
 
     async def _wait_for_manual_files(self) -> list[Any]:
-        """Wait for the owner to click the bypass result and forward files to Saved Messages."""
+        """Wait until the owner sends /done; there is deliberately no time limit."""
         queue = self.manual_file_queue
         if queue is None:
             raise WorkflowError("Manual file collection was not initialized.")
-        first_timeout = int(getattr(self.config, "manual_files_timeout", 1800))
-        idle_timeout = int(getattr(self.config, "manual_files_idle_seconds", 30))
-        deadline = asyncio.get_running_loop().time() + first_timeout
         collected: dict[int, Any] = {}
-        last_received: float | None = None
         while True:
             self._check_cancel()
-            now = asyncio.get_running_loop().time()
-            if last_received is None:
-                remaining = deadline - now
-                if remaining <= 0:
-                    raise WorkflowError("Timed out waiting for files. Open the Bypass Bot, click its link, then forward the downloaded files to Saved Messages.")
-            else:
-                remaining = idle_timeout - (now - last_received)
-                if remaining <= 0:
-                    break
             try:
-                message = await asyncio.wait_for(queue.get(), timeout=min(remaining, 1.0))
+                message = await asyncio.wait_for(queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 continue
+            if message is None:  # /done sentinel
+                break
             if message_has_media(message):
                 collected[int(message.id)] = message
-                last_received = asyncio.get_running_loop().time()
                 if len(collected) > self.config.max_files_per_job:
                     raise WorkflowError(f"Received more than the configured limit of {self.config.max_files_per_job} files.")
         return [collected[mid] for mid in sorted(collected)]
@@ -117,8 +113,8 @@ class AutomationWorkflow:
                     f"🔗 Job #{job_id}: source link sent to {self._setting('bypass')}.\n\n"
                     "Open that Bypass Bot chat, click its bypassed link, then forward all downloaded files "
                     "to this Saved Messages chat in the correct order.\n"
-                    f"I will wait up to {int(getattr(self.config, 'manual_files_timeout', 1800)) // 60} minutes. "
-                    "After the last file, wait for the automatic upload to begin."
+                    "Forward every downloaded file here in the correct order. "
+                    "When you have finished forwarding all files, send /done to start the upload."
                 )
                 source_messages = await self._wait_for_manual_files()
                 self._check_cancel()
@@ -160,17 +156,19 @@ class AutomationWorkflow:
                     self.client, int(file_store.id), int(file_store.id), baseline,
                     idle_seconds=self.config.bot_idle_seconds,
                     max_wait_seconds=self.config.bot_reply_timeout,
-                    stop_on_url=True,
+                    # Do not stop on an unrelated URL: wait for the batch success response
+                    # or the Generate Link button.
                     stop_on_generate_button=True,
                 )
-                generated_url = find_first_new_url(store_replies)
+                generated_url = find_generated_shareable_url(store_replies)
                 if not generated_url:
                     clicked_message = await click_generate_button(store_replies)
                     if clicked_message:
-                        # Some bots edit the button message itself instead of sending a new message.
+                        # Some File Store bots edit the button message in place; others
+                        # send a separate success message. Re-read both forms.
                         try:
                             refreshed = await self.client.get_messages(int(file_store.id), int(clicked_message.id))
-                            generated_url = find_first_new_url([refreshed]) if refreshed else None
+                            generated_url = find_generated_shareable_url([refreshed]) if refreshed else None
                         except Exception:
                             generated_url = None
                         latest = max((int(m.id) for m in store_replies), default=baseline)
@@ -178,11 +176,18 @@ class AutomationWorkflow:
                             self.client, int(file_store.id), int(file_store.id), latest,
                             idle_seconds=self.config.bot_idle_seconds,
                             max_wait_seconds=self.config.bot_reply_timeout,
-                            stop_on_url=True,
                         )
-                        generated_url = generated_url or find_first_new_url(click_replies)
+                        generated_url = generated_url or find_generated_shareable_url(click_replies)
                 if not generated_url:
-                    raise WorkflowError("The File Store bot did not provide a generated URL, and no Generate Link button was found. Check its /getlink workflow.")
+                    # Final history sweep catches a delayed or edited success message.
+                    final_replies = await collect_bot_messages(
+                        self.client, int(file_store.id), int(file_store.id), baseline,
+                        idle_seconds=self.config.bot_idle_seconds,
+                        max_wait_seconds=self.config.bot_reply_timeout,
+                    )
+                    generated_url = find_generated_shareable_url(final_replies)
+                if not generated_url:
+                    raise WorkflowError("The File Store bot did not provide a generated batch URL. Check its /getlink response and Generate Link button.")
 
                 self.db.update_job(job_id, step="shorten", data={"source_chat_id": source_chat_id, "file_count": len(source_messages), "generated_url": generated_url})
                 shortener = await self._bot("shortener")
