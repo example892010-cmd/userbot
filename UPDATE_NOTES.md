@@ -24,3 +24,10 @@
 ## Preserved automation modules
 
 The SQLite database, link parsing, Telegram polling, bypass/File Store/shortener workflow, Saved Messages commands, and per-file job checkpoints remain in the project. The existing File Store bot is not modified. On Render Free, the SQLite file itself remains ephemeral; bot usernames are mirrored to Render environment variables when API persistence is configured.
+
+
+## Manual bypass + automatic File Store handoff
+- The userbot now sends the bypassed Telegram deep link to Saved Messages for the owner to tap manually.
+- The owner forwards the downloaded files back to Saved Messages in order.
+- The userbot waits for the media batch, sends `/getlink` to the configured File Store bot, forwards files in order, and clicks the Generate Link inline button.
+- It checks both a new bot reply and an edited button message for the generated URL before sending it to the configured shortener.
