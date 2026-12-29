@@ -35,6 +35,8 @@ class Config:
     bot_idle_seconds: int = 7
     source_idle_seconds: int = 12
     source_max_wait_seconds: int = 240
+    manual_files_timeout: int = 1800
+    manual_files_idle_seconds: int = 30
     max_files_per_job: int = 1000
     genlink_before_forward: bool = True
     log_level: str = "INFO"
@@ -74,6 +76,8 @@ class Config:
             bot_idle_seconds=_int("BOT_IDLE_SECONDS", 7),
             source_idle_seconds=_int("SOURCE_IDLE_SECONDS", 12),
             source_max_wait_seconds=_int("SOURCE_MAX_WAIT_SECONDS", 240),
+            manual_files_timeout=_int("MANUAL_FILES_TIMEOUT", 1800),
+            manual_files_idle_seconds=_int("MANUAL_FILES_IDLE_SECONDS", 30),
             max_files_per_job=_int("MAX_FILES_PER_JOB", 1000),
             genlink_before_forward=os.getenv("GENLINK_BEFORE_FORWARD", "true").strip().lower() in {"1", "true", "yes", "on"},
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),

@@ -31,6 +31,46 @@ class AutomationWorkflow:
         self.config = config
         self.cancel_event = asyncio.Event()
         self.lock = asyncio.Lock()
+        self.manual_file_queue: asyncio.Queue[Any] | None = None
+
+    def add_manual_media(self, message: Any) -> bool:
+        """Queue a media message the owner manually forwarded to Saved Messages."""
+        if self.manual_file_queue is None or not message_has_media(message):
+            return False
+        self.manual_file_queue.put_nowait(message)
+        return True
+
+    async def _wait_for_manual_files(self) -> list[Any]:
+        """Wait for the owner to click the bypass result and forward files to Saved Messages."""
+        queue = self.manual_file_queue
+        if queue is None:
+            raise WorkflowError("Manual file collection was not initialized.")
+        first_timeout = int(getattr(self.config, "manual_files_timeout", 1800))
+        idle_timeout = int(getattr(self.config, "manual_files_idle_seconds", 30))
+        deadline = asyncio.get_running_loop().time() + first_timeout
+        collected: dict[int, Any] = {}
+        last_received: float | None = None
+        while True:
+            self._check_cancel()
+            now = asyncio.get_running_loop().time()
+            if last_received is None:
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise WorkflowError("Timed out waiting for files. Open the Bypass Bot, click its link, then forward the downloaded files to Saved Messages.")
+            else:
+                remaining = idle_timeout - (now - last_received)
+                if remaining <= 0:
+                    break
+            try:
+                message = await asyncio.wait_for(queue.get(), timeout=min(remaining, 1.0))
+            except asyncio.TimeoutError:
+                continue
+            if message_has_media(message):
+                collected[int(message.id)] = message
+                last_received = asyncio.get_running_loop().time()
+                if len(collected) > self.config.max_files_per_job:
+                    raise WorkflowError(f"Received more than the configured limit of {self.config.max_files_per_job} files.")
+        return [collected[mid] for mid in sorted(collected)]
 
     def request_cancel(self) -> None:
         self.cancel_event.set()
@@ -49,13 +89,9 @@ class AutomationWorkflow:
         return await resolve_bot(self.client, self._setting(key))
 
     async def process_post(self, original: Any) -> None:
-        """Start a job and stop at the manual bypass-link handoff."""
         async with self.lock:
             self.cancel_event.clear()
-            pending = self.db.get_waiting_job()
-            if pending:
-                await self.client.send_message("me", f"⚠️ Job #{pending['id']} is still waiting for files. Finish forwarding that batch before starting another post.")
-                return
+            body = getattr(original, "text", None) or getattr(original, "caption", None) or ""
             urls = extract_urls(original)
             if not urls:
                 await self.client.send_message("me", "I couldn't find a download URL in that post.")
@@ -67,94 +103,40 @@ class AutomationWorkflow:
                 status = job.get("status", "unknown") if job else "unknown"
                 await self.client.send_message("me", f"This post was already processed (job #{job_id}, status: {status}).")
                 return
+            self.db.update_job(job_id, step="bypass")
             try:
-                self.db.update_job(job_id, step="bypass")
-                await self.client.send_message("me", f"⏳ Job #{job_id}: sending the source link to your Bypass Bot...")
+                await self.client.send_message("me", f"⏳ Job #{job_id}: bypassing the source link...")
                 bypass_bot = await self._bot("bypass")
-                bypass_messages = await send_to_bot_and_wait(
-                    self.client, bypass_bot, old_url,
-                    idle_seconds=self.config.bot_idle_seconds,
-                    max_wait_seconds=self.config.bot_reply_timeout,
-                    stop_on_url=True,
-                    stop_after_media_idle=True,
-                )
-                self._check_cancel()
-                bypass_url = find_first_new_url(bypass_messages, excluded={old_url})
-                direct_media = [m for m in bypass_messages if message_has_media(m)]
-                if direct_media and not bypass_url:
-                    # Keep the same manual handoff when a bypass bot returns media
-                    # directly: the owner forwards those files to Saved Messages.
-                    files_after_id = await latest_message_id(self.client, int(original.chat.id))
-                    self.db.update_job(job_id, status="running", step="waiting_files", data={
-                        "original_chat_id": int(original.chat.id),
-                        "original_message_id": int(original.id),
-                        "files_after_id": files_after_id,
-                    })
-                    await self.client.send_message("me", f"📥 Job #{job_id}: the Bypass Bot returned files directly. Forward all of them to Saved Messages in the correct order.")
-                    return
-                if not bypass_url:
-                    summary = "\n".join((getattr(m, "text", None) or getattr(m, "caption", None) or "[media/message]")[:300] for m in bypass_messages[-4:])
-                    raise WorkflowError("The Bypass Bot did not return a link.\n" + (summary or "No response received."))
-
-                # Send the bypassed link to Saved Messages for the owner to tap manually.
-                files_after_id = await latest_message_id(self.client, int(original.chat.id))
+                # Manual bypass handoff: only send the source URL. The owner opens the
+                # Bypass Bot, clicks its returned link, and forwards the resulting files
+                # into Saved Messages. We deliberately do not wait for a bypass reply.
+                self.manual_file_queue = asyncio.Queue()
+                await safe_telegram_call(lambda: self.client.send_message(int(bypass_bot.id), old_url))
                 await self.client.send_message(
                     "me",
-                    f"🔗 Job #{job_id}: bypass link is ready. Tap this link, get the files, then forward all files to Saved Messages in the correct order.\n\n{bypass_url}",
-                    disable_web_page_preview=True,
+                    f"🔗 Job #{job_id}: source link sent to {self._setting('bypass')}.\n\n"
+                    "Open that Bypass Bot chat, click its bypassed link, then forward all downloaded files "
+                    "to this Saved Messages chat in the correct order.\n"
+                    f"I will wait up to {int(getattr(self.config, 'manual_files_timeout', 1800)) // 60} minutes. "
+                    "After the last file, wait for the automatic upload to begin."
                 )
-                files_after_id = await latest_message_id(self.client, int(original.chat.id))
-                self.db.update_job(job_id, status="running", step="waiting_files", data={
-                    "original_chat_id": int(original.chat.id),
-                    "original_message_id": int(original.id),
-                    "files_after_id": files_after_id,
-                    "bypass_url": bypass_url,
-                })
-                await self.client.send_message("me", f"📥 Job #{job_id}: waiting for you to forward the downloaded files here.")
-            except Exception as exc:
-                log.exception("Job %s failed during bypass", job_id)
-                self.db.update_job(job_id, status="failed", error=str(exc))
-                await safe_telegram_call(lambda: self.client.send_message("me", f"❌ Job #{job_id} failed: {str(exc)[:1200]}"))
-            finally:
-                self.cancel_event.clear()
-
-    async def process_saved_files(self, job_id: int, direct_media: list[Any] | None = None) -> None:
-        """Store the files forwarded by the owner, generate and shorten the link."""
-        async with self.lock:
-            self.cancel_event.clear()
-            try:
-                job = self.db.get_job(job_id)
-                if not job:
-                    raise WorkflowError(f"Job #{job_id} was not found in SQLite.")
-                rows = sorted(self.db.get_job_files(job_id), key=lambda row: int(row["source_message_id"]))
-                if direct_media:
-                    source_chat_id = int(direct_media[0].chat.id)
-                    source_messages = sorted(direct_media, key=lambda m: int(m.id))
-                else:
-                    if not rows:
-                        raise WorkflowError("No forwarded files were detected in Saved Messages.")
-                    source_chat_id = int(rows[0]["source_chat_id"])
-                    source_messages = []
-                    for row in rows:
-                        msg = await self.client.get_messages(source_chat_id, int(row["source_message_id"]))
-                        if msg and message_has_media(msg):
-                            source_messages.append(msg)
-                source_messages = sorted({int(m.id): m for m in source_messages if message_has_media(m)}.values(), key=lambda m: int(m.id))
+                source_messages = await self._wait_for_manual_files()
+                self._check_cancel()
                 if not source_messages:
-                    raise WorkflowError("No media files were found in the forwarded Saved Messages batch.")
+                    raise WorkflowError("No forwarded media files were received in Saved Messages.")
+                source_chat_id = int(self.client.me.id)
                 if len(source_messages) > self.config.max_files_per_job:
                     raise WorkflowError(f"Found {len(source_messages)} files; configured safety limit is {self.config.max_files_per_job}.")
 
-                self.db.update_job(job_id, step="forward", data={**job.get("data", {}), "source_chat_id": source_chat_id, "file_count": len(source_messages)})
-                file_store = await self._bot("filestore")
-                baseline = await latest_message_id(self.client, int(file_store.id))
-                # The pictured File Store flow starts its upload session with /getlink.
-                await safe_telegram_call(lambda: self.client.send_message(int(file_store.id), "/getlink"))
-                await asyncio.sleep(2)
-                await self.client.send_message("me", f"📦 Job #{job_id}: forwarding {len(source_messages)} files in original order to @{file_store.username}...")
+                self.db.update_job(job_id, step="forward", data={"source_chat_id": source_chat_id, "file_count": len(source_messages)})
                 for media_message in source_messages:
                     self._check_cancel()
                     self.db.add_job_file(job_id, source_chat_id, int(media_message.id))
+                file_store = await self._bot("filestore")
+                baseline = await latest_message_id(self.client, int(file_store.id))
+                await safe_telegram_call(lambda: self.client.send_message(int(file_store.id), "/getlink"))
+                await asyncio.sleep(2)  # Let the File Store bot enter its receive-files mode.
+                await self.client.send_message("me", f"📦 Job #{job_id}: forwarding {len(source_messages)} files in order to @{file_store.username}...")
                 for row in self.db.get_job_files(job_id):
                     self._check_cancel()
                     if row["status"] == "sent":
@@ -173,6 +155,7 @@ class AutomationWorkflow:
 
                 self._check_cancel()
                 self.db.update_job(job_id, step="generate")
+                await asyncio.sleep(2)  # Let the File Store bot finish processing the batch.
                 store_replies = await collect_bot_messages(
                     self.client, int(file_store.id), int(file_store.id), baseline,
                     idle_seconds=self.config.bot_idle_seconds,
@@ -184,17 +167,12 @@ class AutomationWorkflow:
                 if not generated_url:
                     clicked_message = await click_generate_button(store_replies)
                     if clicked_message:
-                        # The bot may edit the same inline-button message after the
-                        # callback. Poll that exact message before waiting for new IDs.
-                        for _ in range(8):
-                            try:
-                                refreshed = await self.client.get_messages(int(file_store.id), int(clicked_message.id))
-                                generated_url = find_first_new_url([refreshed]) if refreshed else None
-                            except Exception:
-                                generated_url = None
-                            if generated_url:
-                                break
-                            await asyncio.sleep(1)
+                        # Some bots edit the button message itself instead of sending a new message.
+                        try:
+                            refreshed = await self.client.get_messages(int(file_store.id), int(clicked_message.id))
+                            generated_url = find_first_new_url([refreshed]) if refreshed else None
+                        except Exception:
+                            generated_url = None
                         latest = max((int(m.id) for m in store_replies), default=baseline)
                         click_replies = await collect_bot_messages(
                             self.client, int(file_store.id), int(file_store.id), latest,
@@ -204,9 +182,9 @@ class AutomationWorkflow:
                         )
                         generated_url = generated_url or find_first_new_url(click_replies)
                 if not generated_url:
-                    raise WorkflowError("File Store did not return a link after its GENERATE LINK button was clicked. Check that the button appears after all files are forwarded.")
+                    raise WorkflowError("The File Store bot did not provide a generated URL, and no Generate Link button was found. Check its /getlink workflow.")
 
-                self.db.update_job(job_id, step="shorten", data={**job.get("data", {}), "source_chat_id": source_chat_id, "file_count": len(source_messages), "generated_url": generated_url})
+                self.db.update_job(job_id, step="shorten", data={"source_chat_id": source_chat_id, "file_count": len(source_messages), "generated_url": generated_url})
                 shortener = await self._bot("shortener")
                 shortener_replies = await send_to_bot_and_wait(
                     self.client, shortener, generated_url,
@@ -218,21 +196,27 @@ class AutomationWorkflow:
                 if not shortened_url:
                     raise WorkflowError("The URL Shortener bot did not return a new URL.")
 
-                original = await self.client.get_messages(int(job["source_chat_id"]), int(job["source_message_id"]))
-                if not original:
-                    raise WorkflowError("Could not retrieve the original Saved Messages post to update it.")
+                self._check_cancel()
                 self.db.update_job(job_id, step="edit", new_url=shortened_url)
-                await self._replace_original_post(original, job["old_url"], shortened_url)
+                await self._replace_original_post(original, old_url, shortened_url)
                 self.db.update_job(job_id, status="completed", step="done", new_url=shortened_url)
-                await safe_telegram_call(lambda: self.client.send_message(
-                    "me", f"✅ Job #{job_id} completed.\nFiles: {len(source_messages)}\nNew link: {shortened_url}",
-                    disable_web_page_preview=True,
-                ))
+                try:
+                    await safe_telegram_call(lambda: self.client.send_message(
+                        "me",
+                        f"✅ Job #{job_id} completed.\nFiles: {len(source_messages)}\nNew link: {shortened_url}",
+                        disable_web_page_preview=True,
+                    ))
+                except Exception:
+                    log.exception("Job %s completed, but the final notification could not be sent", job_id)
             except Exception as exc:
-                log.exception("Job %s failed while storing forwarded files", job_id)
+                log.exception("Job %s failed", job_id)
                 self.db.update_job(job_id, status="failed", error=str(exc))
-                await safe_telegram_call(lambda: self.client.send_message("me", f"❌ Job #{job_id} failed:\n{str(exc)[:1500]}"))
+                try:
+                    await safe_telegram_call(lambda: self.client.send_message("me", f"❌ Job #{job_id} failed:\n{str(exc)[:1500]}\n\nCheck the original post and File Store chat before retrying."))
+                except Exception:
+                    log.exception("Could not send failure notification for job %s", job_id)
             finally:
+                self.manual_file_queue = None
                 self.cancel_event.clear()
 
     async def _collect_from_bypass_result(self, url: str) -> tuple[list[Any], int]:
