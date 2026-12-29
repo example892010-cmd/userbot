@@ -42,6 +42,11 @@ async def latest_message_id(client: Any, chat_id: int) -> int:
     return 0
 
 
+def _message_signature(message: Any) -> tuple[str, str, bool]:
+    text = str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
+    return (text, repr(getattr(message, "reply_markup", None)), message_has_media(message))
+
+
 async def collect_bot_messages(
     client: Any,
     chat_id: int,
@@ -59,7 +64,7 @@ async def collect_bot_messages(
     last_new = started
     found: dict[int, Any] = {}
     while time.monotonic() - started < max_wait_seconds:
-        previous_ids = set(found)
+        previous_state = {mid: _message_signature(msg) for mid, msg in found.items()}
         offset_id = 0
         reached_boundary = False
         try:
@@ -72,14 +77,7 @@ async def collect_bot_messages(
                         break
                     page.append(message)
                     sender = getattr(message, "from_user", None)
-                    sender_id = int(sender.id) if sender and getattr(sender, "id", None) is not None else None
-                    incoming = not bool(getattr(message, "outgoing", False))
-                    # In private bot chats, a bot may forward/copy media from a channel.
-                    # Such messages can have sender_chat (or no from_user), so filtering
-                    # strictly by from_user == bot_user_id silently drops the files.
-                    same_bot = sender_id == int(bot_user_id)
-                    forwarded_channel_post = getattr(message, "sender_chat", None) is not None
-                    if incoming and (same_bot or forwarded_channel_post or message_has_media(message)):
+                    if sender and int(sender.id) == int(bot_user_id) and not getattr(message, "outgoing", False):
                         found[message_id] = message
                 if reached_boundary or len(page) < 100 or not page:
                     break
@@ -90,7 +88,8 @@ async def collect_bot_messages(
         except Exception:
             log.exception("Could not read chat history for %s", chat_id)
         now = time.monotonic()
-        if set(found) - previous_ids:
+        current_state = {mid: _message_signature(msg) for mid, msg in found.items()}
+        if current_state != previous_state:
             last_new = now
         if found:
             ordered = [found[k] for k in sorted(found)]
@@ -181,3 +180,27 @@ def find_first_new_url(messages: list[Any], excluded: set[str] | None = None) ->
             if url not in excluded:
                 return url
     return None
+
+
+def find_generated_shareable_url(messages: list[Any], excluded: set[str] | None = None) -> str | None:
+    """Prefer the File Store's explicit Shareable Link / batch start URL."""
+    import re
+
+    excluded = excluded or set()
+    ordered = list(messages)
+    # Prefer URLs explicitly labelled as the generated shareable link.
+    for message in ordered:
+        body = str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
+        match = re.search(r"shareable\s+link\s*:\s*(https?://\S+)", body, re.IGNORECASE)
+        if match:
+            candidate = match.group(1).rstrip(".,!?:;\"')]")
+            if candidate not in excluded:
+                return candidate
+    # Batch links are the expected File Store output; avoid unrelated URLs/buttons.
+    for message in ordered:
+        for candidate in extract_urls(message):
+            if candidate in excluded:
+                continue
+            if re.search(r"(?:[?&]start=|/start(?:%3D|=))batch_", candidate, re.IGNORECASE):
+                return candidate
+    return find_first_new_url(ordered, excluded=excluded)
