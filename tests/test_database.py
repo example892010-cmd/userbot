@@ -32,6 +32,20 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(job["new_url"], "https://short.example")
             db2.close()
 
+    def test_waiting_files_job_is_retrievable_with_json_data(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Database(str(Path(temp) / "waiting.sqlite3"))
+            job_id, created = db.create_job(12345, 77, "https://source.example")
+            self.assertTrue(created)
+            db.update_job(job_id, status="running", step="waiting_files", data={"files_after_id": 80})
+            waiting = db.get_waiting_job()
+            self.assertEqual(waiting["id"], job_id)
+            self.assertEqual(waiting["step"], "waiting_files")
+            self.assertEqual(waiting["data"]["files_after_id"], 80)
+            db.update_job(job_id, step="forward")
+            self.assertIsNone(db.get_waiting_job())
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
