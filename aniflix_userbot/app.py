@@ -7,6 +7,7 @@ from typing import Any
 
 from pyrogram import Client, filters, idle
 
+from .anime_auto_post import AnimeAutoPoster, DEFAULT_RENAME_FORMAT, resolve_channel_id, validate_rename_format
 from .config import Config
 from .database import Database
 from .links import extract_urls
@@ -15,6 +16,19 @@ from .workflow import AutomationWorkflow
 
 
 log = logging.getLogger(__name__)
+
+def _forwarded_channel_chat(message: Any) -> Any | None:
+    """Return the source channel when /setanimechannel replies to a forwarded post."""
+    reply = getattr(message, "reply_to_message", None)
+    if reply is None:
+        return None
+    forwarded_chat = getattr(reply, "forward_from_chat", None)
+    if forwarded_chat is not None:
+        return forwarded_chat
+    origin = getattr(reply, "forward_origin", None)
+    if origin is not None:
+        return getattr(origin, "chat", None)
+    return None
 
 
 async def _handle_done_command(workflow: AutomationWorkflow | None, message: Any) -> None:
@@ -32,6 +46,7 @@ async def _handle_done_command(workflow: AutomationWorkflow | None, message: Any
 def register_userbot_handlers(app: Client, db: Database, config: Config) -> None:
     """Register the original Saved Messages automation handlers unchanged in behavior."""
     workflow: AutomationWorkflow | None = None
+    anime_auto_poster = AnimeAutoPoster(app, db, config)
 
     @app.on_message(filters.private, group=0)
     async def commands_handler(client: Client, message: Any) -> None:
@@ -52,11 +67,15 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 "/setbypass @BotUsername - set bypass bot\n"
                 "/setfilestore @BotUsername - set existing File Store bot\n"
                 "/setshortener @BotUsername - set URL shortener bot\n"
-                "/testbots - test all configured bots\n"
-                "/status - show recent job status\n"
-                "/done - finish forwarding files and start the upload\n"
-                "/cancel - request cancellation of the active job\n\n"
-                "Forward one post containing the source link to Saved Messages. Then manually click the Bypass Bot result and forward its files here. When all files are forwarded, send /done in Saved Messages."
+                "/setanimechannel -100ChannelID - set the Anime File Channel (private channels supported)\n"
+                "/setrenamebot @BotUsername - set the File Rename Bot\n"
+                "/setrenameformat <template> - set the output filename format\n"
+                "/testbots - test all configured Project 1 bots\n"
+                "/status - show recent Project 1 job status\n"
+                "/done - finish forwarding Project 1 files and start the upload\n"
+                "/cancel - request cancellation of the active Project 1 job\n\n"
+                "Project 1: forward a post containing the source link to Saved Messages, manually complete bypass, then send /done.\n"
+                "Project 2: send exactly 3 original anime files to the configured Anime File Channel. No start command is needed."
             )
             return
 
@@ -66,12 +85,18 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 "⚙️ ANIFLIX Userbot settings\n\n"
                 f"Bypass Bot: {values.get('bypass', 'Not set')}\n"
                 f"File Store Bot: {values.get('filestore', 'Not set')}\n"
-                f"Shortener Bot: {values.get('shortener', 'Not set')}\n\n"
+                f"Shortener Bot: {values.get('shortener', 'Not set')}\n"
+                f"Anime File Channel: {values.get('anime_channel', 'Not set')}\n"
+                f"Rename Bot: {values.get('rename_bot', 'Not set')}\n"
+                f"Rename Format: {values.get('rename_format', DEFAULT_RENAME_FORMAT)}\n\n"
                 "Set or change them with:\n"
                 "/setbypass @BotUsername\n"
                 "/setfilestore @BotUsername\n"
-                "/setshortener @BotUsername\n\n"
-                "For a personal-account userbot, settings are text commands rather than bot-style inline buttons."
+                "/setshortener @BotUsername\n"
+                "/setanimechannel -100ChannelID\n"
+                "/setrenamebot @BotUsername\n"
+                "/setrenameformat {title} S{season} Ep{episode} [{quality}] [{audio}].{extension}\n\n"
+                "Project 2 starts automatically after 3 files arrive in the configured Anime File Channel."
             )
             return
 
@@ -91,6 +116,67 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 await message.reply_text(f"✅ {setting_commands[command].title()} Bot saved: {username}")
             except Exception as exc:
                 await message.reply_text(f"❌ Could not save bot: {str(exc)[:500]}")
+            return
+
+        if command == "/setanimechannel":
+            try:
+                if argument:
+                    target: int | str = int(argument) if argument.lstrip("-").isdigit() else argument
+                    chat = await client.get_chat(target)
+                else:
+                    forwarded_chat = _forwarded_channel_chat(message)
+                    if forwarded_chat is None:
+                        await message.reply_text(
+                            "Usage: /setanimechannel -100ChannelID\n"
+                            "Or reply to a forwarded post from the private channel with /setanimechannel.\n"
+                            "The logged-in account must already be a member of that channel."
+                        )
+                        return
+                    chat = await client.get_chat(int(forwarded_chat.id))
+                channel_id = resolve_channel_id(chat)
+                db.set_setting("anime_channel", str(channel_id))
+                await message.reply_text(
+                    f"✅ Anime File Channel saved: {getattr(chat, 'title', None) or channel_id}\n"
+                    f"Channel ID: `{channel_id}`\n"
+                    "Send exactly 3 original anime files to this channel to start Project 2."
+                )
+            except Exception as exc:
+                await message.reply_text(f"❌ Could not access that channel: {str(exc)[:400]}")
+            return
+
+        if command == "/setrenamebot":
+            if not argument:
+                await message.reply_text("Usage: /setrenamebot @BotUsername")
+                return
+            try:
+                bot = await resolve_bot(client, argument)
+                username = "@" + (bot.username or argument.lstrip("@"))
+                db.set_setting("rename_bot", username)
+                db.set_setting("rename_bot_id", str(bot.id))
+                await message.reply_text(f"✅ Rename Bot saved: {username}\nThe bot will always select the Document output option.")
+            except Exception as exc:
+                await message.reply_text(f"❌ Could not save Rename Bot: {str(exc)[:400]}")
+            return
+
+        if command == "/setrenameformat":
+            if not argument:
+                await message.reply_text(
+                    "Usage: /setrenameformat {title} S{season} Ep{episode} [{quality}] [{audio}].{extension}\n\n"
+                    "Available placeholders: {title}, {season}, {season_number}, {episode}, {quality}, {audio}, {extension}, {filename}."
+                )
+                return
+            try:
+                template = validate_rename_format(argument)
+                db.set_setting("rename_format", template)
+                sample = "Laid Off Cheat-Granting Mage S1 Ep4 [480p] [TAMIL].mkv"
+                from .anime_auto_post import build_renamed_filename
+                await message.reply_text(
+                    "✅ Rename Format saved.\n\n"
+                    f"Template: `{template}`\n"
+                    f"Example: `{build_renamed_filename(sample, template)}`"
+                )
+            except Exception as exc:
+                await message.reply_text(f"❌ Invalid Rename Format: {str(exc)[:400]}")
             return
 
         if command == "/testbots":
@@ -177,6 +263,15 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
         await workflow.process_post(message)
 
 
+    @app.on_message(filters.media, group=2)
+    async def anime_file_channel_handler(client: Client, message: Any) -> None:
+        # Only media arriving in the configured channel is accepted by Project 2.
+        try:
+            await anime_auto_poster.handle_channel_message(message)
+        except Exception:
+            log.exception("Anime Auto-Post channel handler failed")
+
+
 async def start_userbot(config: Config, db: Database) -> Client:
     """Verify authorization before calling start(), so Render never reaches ainput()."""
     if not config.session_string:
@@ -212,7 +307,11 @@ async def start_userbot(config: Config, db: Database) -> Client:
         me = await app.get_me()
         log.info("Logged in as %s (id=%s)", me.username or me.first_name, me.id)
         try:
-            await app.send_message("me", "✅ ANIFLIX Userbot started. Send /settings to configure the three bots.")
+            await app.send_message(
+                "me",
+                "✅ ANIFLIX Userbot started. Send /settings to configure Project 1 and Project 2.\n"
+                "Project 2 starts automatically when 3 anime files arrive in the configured Anime File Channel."
+            )
         except Exception:
             log.warning("Userbot started, but its startup notice could not be sent to Saved Messages")
         return app
