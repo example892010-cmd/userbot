@@ -87,20 +87,23 @@ After personal-account login succeeds, open **Saved Messages** and send:
 
 Settings are stored in SQLite and, when Render API persistence is enabled, also backed up to the service environment. `/testbots` resolves each username and sends `/start` to test whether the bot chat responds. Some bots do not reply to `/start`; these are reported as “account found, but no /start reply observed”, not as definitely broken.
 
-Forward the original anime post (photo/caption + shortened URL or text/URL) into **Saved Messages** to start a job. The userbot:
+Forward the original anime post (photo/caption + shortened URL or text/URL) into **Saved Messages** to start a job. The userbot follows this manual-bypass / automatic-store sequence:
 
-1. Sends the URL to the configured bypass bot.
-2. Collects the returned Telegram bot-delivered media or accessible Telegram message media.
-3. Forwards files in original order to the existing File Store bot.
-4. Sends `/genlink`, then detects and presses the **Generate Link** button if necessary.
-5. Sends the generated URL to the shortener bot.
-6. Replaces the old URL in the Saved Messages copy while preserving visible link text and Telegram formatting.
+1. Sends the source URL to the configured bypass bot.
+2. Posts the returned **bypassed Telegram link** into Saved Messages. You tap it yourself; the userbot does not automatically open the deep link.
+3. The destination bot sends the files. You forward all those files back into Saved Messages in the correct order.
+4. The userbot detects the forwarded media batch, starts your existing File Store bot with `/getlink`, and forwards the files in message order.
+5. It detects and presses the **GENERATE LINK** inline button shown by the File Store bot. It checks both a new reply and an edited version of the same button message for the generated URL.
+6. Sends the generated URL to the configured shortener bot.
+7. Replaces the old URL in the Saved Messages post while preserving visible link text and Telegram formatting.
+
+Forward all files for one job together, in order, before starting another job. The userbot waits for a short quiet period after the last forwarded media message before it starts the File Store upload.
 
 The original source-channel post is not edited. Telegram does not let a user edit another person's forwarded message in place. For a forwarded post in Saved Messages, the app creates a replacement and deletes the old Saved Messages copy only after the replacement has been created; the replacement cannot retain Telegram's original “Forwarded from” attribution.
 
 ## Integration limits
 
-Each bot has its own command and response format. This build handles common patterns: bypass bot returning a Telegram bot deep link or Telegram message link, or delivering media directly; File Store bot using `/genlink` and a “Generate Link” inline button; and shortener bot returning a URL in text or a text-link entity.
+Each bot has its own command and response format. This build expects the bypass bot to return a clickable Telegram link and the File Store bot to accept `/getlink`, then show a button labelled with “Generate Link”. The user manually taps the bypass link and forwards the resulting media to Saved Messages. The userbot handles a generated URL returned in text, a URL entity, or an edited button message.
 
 It does not scrape arbitrary third-party websites, solve CAPTCHA/human-verification flows, access invite-only or protected content without account access, or infer custom bot protocols from usernames. If one of your bots uses a different sequence or button label, that adapter needs to be customized.
 
