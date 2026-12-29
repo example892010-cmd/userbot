@@ -22,6 +22,8 @@ class ConfigTests(unittest.TestCase):
             "RENDER_API_KEY": "render-key",
             "RENDER_SERVICE_ID": "srv-123",
             "DATABASE_PATH": "data/custom.sqlite3",
+            "MANUAL_FILES_TIMEOUT": "2400",
+            "MANUAL_FILES_IDLE_SECONDS": "45",
         }
         with patch.dict(os.environ, env, clear=False):
             config = Config.from_env()
@@ -33,6 +35,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.render_api_key, "render-key")
         self.assertEqual(config.render_service_id, "srv-123")
         self.assertEqual(config.database_path, "data/custom.sqlite3")
+        self.assertEqual(config.manual_files_timeout, 2400)
+        self.assertEqual(config.manual_files_idle_seconds, 45)
 
     def test_owner_id_must_be_numeric(self):
         env = {"API_ID": "12345", "API_HASH": "hash", "OWNER_ID": "not-a-number"}
