@@ -95,6 +95,16 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(updated_entities[0].url, new_url)
         self.assertEqual(updated_entities[0].length, len(visible))
 
+    def test_replace_visible_url_even_when_it_is_a_text_link(self):
+        install_fake_pyrogram_types()
+        old_url = "https://vplink.in/oLpew42a37"
+        new_url = "https://vplink.in/oLpew"
+        entity = DummyEntity(EntityType.TEXT_LINK, 0, len(old_url), url=old_url)
+        updated_text, updated_entities = replace_url_in_text(old_url, [entity], old_url, new_url)
+        self.assertEqual(updated_text, new_url)
+        self.assertEqual(updated_entities[0].url, new_url)
+        self.assertEqual(updated_entities[0].length, len(new_url))
+
     def test_replace_plain_url_and_adjust_entity_offsets(self):
         install_fake_pyrogram_types()
         old_url = "https://old.example/x"
