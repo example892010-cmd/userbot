@@ -11,12 +11,8 @@ class FakeDB:
 
 
 class ManualHandoffTests(unittest.TestCase):
-    def make_workflow(self, *, idle=1, maximum=10):
-        config = SimpleNamespace(
-            manual_files_timeout=3,
-            manual_files_idle_seconds=idle,
-            max_files_per_job=maximum,
-        )
+    def make_workflow(self, *, maximum=10):
+        config = SimpleNamespace(max_files_per_job=maximum)
         workflow = AutomationWorkflow(SimpleNamespace(), FakeDB(), config)
         workflow.manual_file_queue = asyncio.Queue()
         return workflow
@@ -29,26 +25,46 @@ class ManualHandoffTests(unittest.TestCase):
         self.assertFalse(workflow.add_manual_media(text))
         self.assertEqual(workflow.manual_file_queue.qsize(), 1)
 
-    def test_wait_collects_files_in_saved_messages_order(self):
-        workflow = self.make_workflow(idle=1)
+    def test_done_releases_collection_and_preserves_saved_messages_order(self):
+        workflow = self.make_workflow()
         workflow.manual_file_queue.put_nowait(SimpleNamespace(id=12, document=object()))
         workflow.manual_file_queue.put_nowait(SimpleNamespace(id=10, video=object()))
-        files = asyncio.run(workflow._wait_for_manual_files())
+
+        async def collect():
+            self.assertTrue(workflow.finish_manual_files())
+            return await workflow._wait_for_manual_files()
+
+        files = asyncio.run(collect())
         self.assertEqual([m.id for m in files], [10, 12])
 
-    def test_wait_times_out_if_owner_never_forwards_files(self):
+    def test_done_is_rejected_when_no_collection_is_active(self):
         workflow = self.make_workflow()
-        workflow.config.manual_files_timeout = 1
-        with self.assertRaisesRegex(Exception, "Timed out waiting for files"):
-            asyncio.run(workflow._wait_for_manual_files())
+        workflow.manual_file_queue = None
+        self.assertFalse(workflow.finish_manual_files())
+
+    def test_duplicate_done_does_not_add_extra_sentinels(self):
+        workflow = self.make_workflow()
+        self.assertTrue(workflow.finish_manual_files())
+        self.assertFalse(workflow.finish_manual_files())
+        self.assertEqual(workflow.manual_file_queue.qsize(), 1)
 
     def test_cancel_stops_manual_wait(self):
         workflow = self.make_workflow()
-        async def run():
+
+        async def collect():
             workflow.request_cancel()
             await workflow._wait_for_manual_files()
+
         with self.assertRaisesRegex(Exception, "cancelled"):
-            asyncio.run(run())
+            asyncio.run(collect())
+
+    def test_file_limit_is_enforced_after_done(self):
+        workflow = self.make_workflow(maximum=1)
+        workflow.manual_file_queue.put_nowait(SimpleNamespace(id=10, document=object()))
+        workflow.manual_file_queue.put_nowait(SimpleNamespace(id=11, document=object()))
+        workflow.finish_manual_files()
+        with self.assertRaisesRegex(Exception, "configured limit"):
+            asyncio.run(workflow._wait_for_manual_files())
 
 
 if __name__ == "__main__":
