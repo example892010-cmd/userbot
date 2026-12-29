@@ -118,6 +118,18 @@ class Database:
             result["data"] = json.loads(result.pop("data_json") or "{}")
             return result
 
+    def get_waiting_job(self) -> dict[str, Any] | None:
+        """Return the newest job waiting for manually forwarded Saved Messages files."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM jobs WHERE status='running' AND step='waiting_files' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            result = dict(row)
+            result["data"] = json.loads(result.pop("data_json") or "{}")
+            return result
+
     def add_job_file(self, job_id: int, source_chat_id: int, source_message_id: int) -> None:
         with self._lock, self._db:
             self._db.execute(
