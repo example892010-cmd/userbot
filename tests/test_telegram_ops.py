@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from unittest.mock import patch
 
-from aniflix_userbot.telegram_ops import collect_bot_messages, safe_telegram_call, click_generate_button
+from aniflix_userbot.telegram_ops import collect_bot_messages, safe_telegram_call, find_generated_shareable_url
 
 
 class FakeClient:
@@ -80,22 +80,29 @@ class TelegramOpsTests(unittest.TestCase):
         self.assertEqual(len(result), 150)
         self.assertEqual([m.id for m in result], list(range(2, 152)))
 
-    def test_clicks_generate_link_inline_button(self):
-        class FakeMessage:
-            def __init__(self):
-                self.reply_markup = SimpleNamespace(inline_keyboard=[[
-                    SimpleNamespace(text="⏸ PAUSE"),
-                    SimpleNamespace(text="✅ GENERATE LINK"),
-                ]])
-                self.clicked = None
+    def test_extracts_file_store_shareable_link_response(self):
+        message = SimpleNamespace(
+            text="🎉 Batch Generated Successfully!\n\n• Count: 2 messages\n• Order: Preserved\n• Shareable Link: https://t.me/ANIFLIX_FILES_BOT?start=batch_bQOS",
+            caption=None,
+            entities=[],
+            caption_entities=[],
+            reply_markup=None,
+        )
+        self.assertEqual(
+            find_generated_shareable_url([message]),
+            "https://t.me/ANIFLIX_FILES_BOT?start=batch_bQOS",
+        )
 
-            async def click(self, x, y):
-                self.clicked = (x, y)
-
-        message = FakeMessage()
-        result = asyncio.run(click_generate_button([message]))
-        self.assertIs(result, message)
-        self.assertEqual(message.clicked, (1, 0))
+    def test_extracts_shortener_reply_url(self):
+        from aniflix_userbot.telegram_ops import find_first_new_url
+        message = SimpleNamespace(
+            text="✅ Successfully shortened 1 URL(s):\n\n🔗 https://vplink.in/oGgj",
+            caption=None,
+            entities=[],
+            caption_entities=[],
+            reply_markup=None,
+        )
+        self.assertEqual(find_first_new_url([message], excluded={"https://t.me/original"}), "https://vplink.in/oGgj")
 
 
 if __name__ == "__main__":
