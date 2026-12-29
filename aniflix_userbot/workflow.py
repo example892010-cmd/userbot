@@ -33,11 +33,13 @@ class AutomationWorkflow:
         self.cancel_event = asyncio.Event()
         self.lock = asyncio.Lock()
         self.manual_file_queue: asyncio.Queue[Any] | None = None
+        self.manual_files_finished = False
 
     def finish_manual_files(self) -> bool:
         """Stop collecting forwarded files when the owner sends /done."""
-        if self.manual_file_queue is None:
+        if self.manual_file_queue is None or self.manual_files_finished:
             return False
+        self.manual_files_finished = True
         self.manual_file_queue.put_nowait(None)
         return True
 
@@ -107,6 +109,7 @@ class AutomationWorkflow:
                 # Bypass Bot, clicks its returned link, and forwards the resulting files
                 # into Saved Messages. We deliberately do not wait for a bypass reply.
                 self.manual_file_queue = asyncio.Queue()
+                self.manual_files_finished = False
                 await safe_telegram_call(lambda: self.client.send_message(int(bypass_bot.id), old_url))
                 await self.client.send_message(
                     "me",
@@ -222,6 +225,7 @@ class AutomationWorkflow:
                     log.exception("Could not send failure notification for job %s", job_id)
             finally:
                 self.manual_file_queue = None
+                self.manual_files_finished = False
                 self.cancel_event.clear()
 
     async def _collect_from_bypass_result(self, url: str) -> tuple[list[Any], int]:

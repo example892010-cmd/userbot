@@ -17,6 +17,18 @@ from .workflow import AutomationWorkflow
 log = logging.getLogger(__name__)
 
 
+async def _handle_done_command(workflow: AutomationWorkflow | None, message: Any) -> None:
+    """Handle /done in the logged-in account's Saved Messages chat."""
+    if workflow is None or not workflow.finish_manual_files():
+        await message.reply_text(
+            "There is no active file collection to finish. Forward a post containing the source link first."
+        )
+        return
+    await message.reply_text(
+        "✅ File collection finished. Starting the File Store upload now..."
+    )
+
+
 def register_userbot_handlers(app: Client, db: Database, config: Config) -> None:
     """Register the original Saved Messages automation handlers unchanged in behavior."""
     workflow: AutomationWorkflow | None = None
@@ -42,8 +54,9 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 "/setshortener @BotUsername - set URL shortener bot\n"
                 "/testbots - test all configured bots\n"
                 "/status - show recent job status\n"
+                "/done - finish forwarding files and start the upload\n"
                 "/cancel - request cancellation of the active job\n\n"
-                "Forward one post containing the source link to Saved Messages. Then manually click the Bypass Bot result and forward its files here."
+                "Forward one post containing the source link to Saved Messages. Then manually click the Bypass Bot result and forward its files here. When all files are forwarded, send /done in Saved Messages."
             )
             return
 
@@ -101,6 +114,10 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 except Exception as exc:
                     lines.append(f"❌ {key.title()}: {username} — {str(exc)[:180]}")
             await message.reply_text("\n".join(lines))
+            return
+
+        if command == "/done":
+            await _handle_done_command(workflow, message)
             return
 
         if command == "/status":
