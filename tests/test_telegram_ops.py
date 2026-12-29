@@ -80,6 +80,39 @@ class TelegramOpsTests(unittest.TestCase):
         self.assertEqual(len(result), 150)
         self.assertEqual([m.id for m in result], list(range(2, 152)))
 
+    def test_collects_forwarded_channel_media_from_bot_chat(self):
+        forwarded = SimpleNamespace(
+            id=2,
+            from_user=None,
+            sender_chat=SimpleNamespace(id=-100123),
+            outgoing=False,
+            document=object(),
+            photo=None,
+            video=None,
+            audio=None,
+            animation=None,
+            voice=None,
+            video_note=None,
+            text=None,
+            caption=None,
+            entities=[],
+            caption_entities=[],
+        )
+        client = FakeClient([forwarded])
+
+        async def no_sleep(_seconds):
+            return None
+
+        async def run_test():
+            with patch("aniflix_userbot.telegram_ops.asyncio.sleep", new=no_sleep):
+                return await collect_bot_messages(
+                    client, chat_id=500, bot_user_id=500, after_id=1,
+                    idle_seconds=1, max_wait_seconds=3, stop_after_media_idle=True,
+                )
+
+        result = asyncio.run(run_test())
+        self.assertEqual([m.id for m in result], [2])
+
 
 if __name__ == "__main__":
     unittest.main()
