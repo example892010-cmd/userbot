@@ -1,67 +1,80 @@
 # ANIFLIX Telegram Userbot
 
-A standalone Telegram **user-account** automation project. It does not replace or modify your existing ANIFLIX File Store bot. The userbot talks to the three bot usernames you configure:
+A Telegram **personal-account** automation project controlled by a separate private bot. It does not replace or modify your existing ANIFLIX File Store bot.
 
-1. Bypass bot — accepts the source URL and returns a Telegram link or delivers files directly.
-2. Existing File Store bot — receives files in order, then receives `/genlink`; the userbot looks for a **Generate Link** inline button if no URL is returned immediately.
-3. URL shortener bot — accepts the generated File Store URL and returns a shortened URL.
+## Render deployment — Free Web Service
 
-The new URL is applied to the post forwarded into **Saved Messages**. The visible hyperlink text and Telegram formatting are retained. When the post is a forwarded copy, Telegram does not let the recipient edit the forwarded message in place, so the userbot creates a replacement post and deletes the old Saved Messages copy only after the replacement is successfully created. The source channel's original post is not modified.
+This project supports a Render **Web Service** so it can run on Render's Free plan. The app exposes a small `/health` HTTP endpoint on Render's `PORT`; it does not expose your Telegram account or bot controls over HTTP. Set Render's optional Health Check Path to `/health`.
 
-## Important integration limits
-
-Telegram bots each implement their own commands, response formats, buttons and file-delivery rules. A username alone does not disclose those protocols. This build supports common patterns:
-
-- Bypass bot receives the URL as a message and returns a Telegram bot deep link (`t.me/BotName?start=payload`) or a Telegram message link (`t.me/channel/123`, `t.me/c/channelid/123`).
-- A bot deep link is opened using `/start payload`; media messages delivered by that bot are collected in message order.
-- A Telegram message link is retrieved if the logged-in account already has access. A linked album/media group is collected together.
-- Media is forwarded in ascending message order to the configured File Store bot.
-- By default, the userbot sends `/genlink` first, forwards the files in order, then detects a button containing “Generate Link” (excluding Cancel/Pause) and clicks it. If your File Store bot expects the command after files, set `GENLINK_BEFORE_FORWARD=false` in `.env`.
-- The shortener's response must contain a URL as text or a Telegram text-link entity.
-
-This is not a universal website scraper or downloader. Arbitrary web download pages, invite-only groups without a specific file/message, protected content, inaccessible channels, bot CAPTCHA/human-verification flows, and bot-specific multi-step menus need a dedicated adapter. The userbot does not bypass access controls or protected-content restrictions.
-
-## Telegram constraint
-
-A personal Telegram account cannot edit another person's forwarded message. For a forwarded post in Saved Messages, this app rebuilds the post, updates the URL entity/text, then deletes the old Saved Messages copy. This replacement cannot preserve Telegram's original “Forwarded from” attribution. It does preserve the media and caption/text entities. The original source post remains unchanged.
-
-## Requirements
-
-- Python 3.11
-- Telegram API credentials from https://my.telegram.org
-- Access to the three configured bots from the Telegram account being logged in
-
-## Install and login
+**Build Command**
 
 ```bash
-python -m venv .venv
-# Windows: .venv\\Scripts\\activate
-source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
 ```
 
-Put your `API_ID` and `API_HASH` into `.env`.
-
-For a local interactive login:
+**Start Command**
 
 ```bash
 python main.py
 ```
 
-Pyrogram prompts for the phone number, Telegram OTP and (if enabled) 2FA password, then saves a local session file. Keep that file private.
+The `.python-version` file pins Python to **3.11.11** for the Pyrogram 2.0.106 runtime. Do not change it to Python 3.14 for this build.
 
-For a hosted/non-interactive server, generate a session string locally:
+### Required environment variables
 
-```bash
-python generate_session.py
+```env
+API_ID=your_api_id
+API_HASH=your_api_hash
+CONTROL_BOT_TOKEN=your_botfather_token
+OWNER_ID=your_numeric_telegram_user_id
+SESSION_NAME=aniflix_userbot
+SESSION_DIR=data/sessions
+DATABASE_PATH=data/userbot.sqlite3
+SESSION_STRING=
 ```
 
-Copy the resulting string into `SESSION_STRING` in the server's secret environment variables. Never commit `.env`, a `.session` file, or the session string to GitHub, and never share your OTP/session string with anyone. A session string gives account-level access.
+### Keep the Free Web Service awake and preserve login/settings
 
-## Configure in Telegram
+Render Free Web Services can spin down after 15 minutes without inbound traffic. Add an UptimeRobot HTTP monitor for:
 
-Open **Saved Messages** in the logged-in account and send commands:
+```text
+https://YOUR-RENDER-SERVICE.onrender.com/health
+```
+
+Set the monitor interval to **5 minutes**. This helps keep the service awake. Render Free Web Services do not support persistent disks, and files on their local filesystem can be lost on restarts, redeploys or spin-downs. This project therefore supports automatic persistence through Render's API.
+
+For that automatic persistence, also add these two environment variables:
+
+```env
+RENDER_API_KEY=your_render_api_key
+RENDER_SERVICE_ID=srv-xxxxxxxxxxxxxxxxxxxx
+```
+
+- Create a Render API key in your Render account settings. Give it the minimum service permissions needed to update service environment variables and trigger deployments. Keep it private.
+- Find the service ID in your Render service dashboard URL; it starts with `srv-`.
+- After `/login` succeeds, the app saves the personal-account session string directly into the service's `SESSION_STRING` environment variable, then triggers a deployment. The session string is never sent to the Telegram control bot chat.
+- When you save `/setbypass`, `/setfilestore` or `/setshortener`, each value is also mirrored to `ANIFLIX_BYPASS_BOT`, `ANIFLIX_FILESTORE_BOT` or `ANIFLIX_SHORTENER_BOT` in Render. They are restored into SQLite on the next start.
+- Render's environment-variable update endpoint does not automatically deploy changes; the app explicitly triggers a deployment after saving the login session. Bot-setting mirrors do not trigger a deployment.
+
+If `RENDER_API_KEY` and `RENDER_SERVICE_ID` are omitted, login still works for the current running instance, but the session and SQLite settings can be lost when Render restarts or spins the service down. For durable SQLite job history and session files without Render API mirroring, use a paid Render service with a persistent disk. A paid Background Worker can use the same Build and Start Commands; mount its disk at `/var/data` and set `SESSION_DIR=/var/data/sessions` and `DATABASE_PATH=/var/data/userbot.sqlite3`.
+
+The SQLite database on the Free Web Service is ephemeral. Bot usernames are mirrored to Render environment variables when API persistence is enabled, but detailed job history/checkpoints are not durable across a fresh instance.
+
+## Create the login control bot from your phone
+
+1. Open [@BotFather](https://t.me/BotFather) in Telegram and create a new bot with `/newbot`.
+2. Copy its token into Render as `CONTROL_BOT_TOKEN`. Do not post the token in chats or commit it to GitHub.
+3. Find your numeric Telegram user ID using a trusted ID lookup bot and set it as `OWNER_ID`.
+4. Add the variables above and deploy the service.
+5. Open your new control bot in a private chat and press **Start**.
+6. Send `/login`. Enter your personal Telegram phone number with country code, then the login code Telegram sends to your already-authorized Telegram app/phone. Enter your 2FA password only if requested.
+7. The bot confirms login. With Render API persistence configured, it stores the session in Render and queues a deployment so future starts restore it automatically.
+
+The login control bot accepts commands only from the numeric `OWNER_ID` in a private chat. Phone-number, OTP and 2FA input messages are deleted best-effort after processing and are not written to the database or logs. **Important:** the phone number, OTP and 2FA password are still sent through Telegram to the control bot you created. Use only your own bot. Never share your OTP, 2FA password, BotFather token, Render API key, session file, or session string with anyone.
+
+## Configure the three automation bots
+
+After personal-account login succeeds, open **Saved Messages** and send:
 
 ```text
 /settings
@@ -72,48 +85,48 @@ Open **Saved Messages** in the logged-in account and send commands:
 /status
 ```
 
-`/testbots` resolves each username and sends `/start` to test whether the bot chat responds. Some bots do not reply to `/start`; those are reported as “account found, but no /start reply observed”, not as definitely broken.
+Settings are stored in SQLite and, when Render API persistence is enabled, also backed up to the service environment. `/testbots` resolves each username and sends `/start` to test whether the bot chat responds. Some bots do not reply to `/start`; these are reported as “account found, but no /start reply observed”, not as definitely broken.
 
-Forward the original post (photo/caption/link or text/link) into **Saved Messages** to start a job. The bot processes only forwarded posts with a URL, preventing its own status/replacement messages from triggering another job.
+Forward the original anime post (photo/caption + shortened URL or text/URL) into **Saved Messages** to start a job. The userbot:
 
-## Runtime settings
+1. Sends the URL to the configured bypass bot.
+2. Collects the returned Telegram bot-delivered media or accessible Telegram message media.
+3. Forwards files in original order to the existing File Store bot.
+4. Sends `/genlink`, then detects and presses the **Generate Link** button if necessary.
+5. Sends the generated URL to the shortener bot.
+6. Replaces the old URL in the Saved Messages copy while preserving visible link text and Telegram formatting.
 
-See `.env.example`:
+The original source-channel post is not edited. Telegram does not let a user edit another person's forwarded message in place. For a forwarded post in Saved Messages, the app creates a replacement and deletes the old Saved Messages copy only after the replacement has been created; the replacement cannot retain Telegram's original “Forwarded from” attribution.
 
-- `BOT_REPLY_TIMEOUT` — maximum wait for bypass/File Store/shortener output.
-- `BOT_IDLE_SECONDS` — quiet period after the bot's latest response.
-- `SOURCE_IDLE_SECONDS` / `SOURCE_MAX_WAIT_SECONDS` — collection window for media delivered after opening a Telegram bot deep link.
-- `MAX_FILES_PER_JOB` — safety cap (default 1000).
-- `GENLINK_BEFORE_FORWARD` — whether to send `/genlink` before forwarding files (default `true`). Set to `false` for bots that expect the command after the files.
+## Integration limits
 
-Settings are persisted in `data/userbot.sqlite3`. Job and per-file forwarding checkpoints are stored there too. If the process stops partway through forwarding, check `/status` and the File Store bot chat before starting a new job. Telegram's forward operation and local SQLite update cannot be made transactionally atomic; a crash in the tiny interval between the remote forward and local checkpoint can cause one file to be forwarded twice if you manually restart the same batch. The app does not automatically replay an incomplete job for this reason.
+Each bot has its own command and response format. This build handles common patterns: bypass bot returning a Telegram bot deep link or Telegram message link, or delivering media directly; File Store bot using `/genlink` and a “Generate Link” inline button; and shortener bot returning a URL in text or a text-link entity.
 
-## Run with Docker
+It does not scrape arbitrary third-party websites, solve CAPTCHA/human-verification flows, access invite-only or protected content without account access, or infer custom bot protocols from usernames. If one of your bots uses a different sequence or button label, that adapter needs to be customized.
 
-```bash
-docker build -t aniflix-userbot .
-docker run --restart unless-stopped --env-file .env -v aniflix-data:/app/data aniflix-userbot
-```
+## Control bot commands
 
-For a local session-file login, mount the session file or use `SESSION_STRING` as a secret environment variable.
+- `/start` or `/help` — show login help
+- `/login` — start personal-account login
+- `/status` — show login status
+- `/cancel` — cancel an unfinished login
+- `/logout` — log out the personal Telegram account and delete its saved session; restart the Render service before logging in again
 
-## Commands
+## Saved Messages commands
 
 - `/start`, `/help` — instructions
-- `/settings` — show configured usernames
+- `/settings` — show configured bot usernames
 - `/setbypass @username` — set bypass bot
 - `/setfilestore @username` — set existing File Store bot
 - `/setshortener @username` — set URL shortener bot
-- `/testbots` — test bot chats
-- `/status` — recent jobs
+- `/testbots` — test all configured bots
+- `/status` — recent job status
 - `/cancel` — request cancellation at the next safe checkpoint
 
 ## Tests
-
-Run:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-The included tests cover URL extraction, Telegram-link parsing, and persistence. They do not simulate live Telegram bot integrations; test with your own configured bots before enabling unattended processing.
+Tests cover SQLite settings/job checkpoints, URL handling, Telegram polling helpers, config validation, login input normalization, Render environment persistence request handling and the health endpoint. They do not simulate Telegram's live authorization servers or your three custom bot integrations; those require testing with your own Telegram account and bot chats.
