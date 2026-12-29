@@ -2,121 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
+import re
 from typing import Any
 
 from pyrogram import Client, filters, idle
+from pyrogram.errors import SessionPasswordNeeded
 
 from .config import Config
 from .database import Database
 from .links import extract_urls
-from .login_flow import LoginState, normalize_code, normalize_phone
-from .health_server import start_health_server
-from .render_store import RenderAPIError, RenderEnvStore
+from .render_api import RenderAPIError, persist_session_and_deploy
 from .telegram_ops import resolve_bot, send_to_bot_and_wait
 from .workflow import AutomationWorkflow
+
 
 log = logging.getLogger(__name__)
 
 
-async def run() -> None:
-    config = Config.from_env()
-    os.umask(0o077)  # Restrict local SQLite/session file permissions on all platforms.
-    config.prepare_storage()
-    logging.basicConfig(
-        level=getattr(logging, config.log_level, logging.INFO),
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    )
-    db = Database(config.database_path)
-    render_store = RenderEnvStore(config.render_api_key, config.render_service_id)
-    setting_env_names = {
-        "bypass": "ANIFLIX_BYPASS_BOT",
-        "filestore": "ANIFLIX_FILESTORE_BOT",
-        "shortener": "ANIFLIX_SHORTENER_BOT",
-    }
-    # Render Free filesystems are ephemeral. Restore settings mirrored to service env vars.
-    for setting_key, env_name in setting_env_names.items():
-        persisted_value = os.getenv(env_name, "").strip()
-        if persisted_value:
-            db.set_setting(setting_key, persisted_value)
-
-    user_kwargs: dict[str, Any] = {
-        "name": config.session_name,
-        "api_id": config.api_id,
-        "api_hash": config.api_hash,
-        "workdir": config.session_dir,
-        "workers": 8,
-    }
-    if config.session_string:
-        user_kwargs["session_string"] = config.session_string
-        user_kwargs["in_memory"] = True
-    app = Client(**user_kwargs)
-
-    control_bot = Client(
-        "aniflix_control_bot",
-        api_id=config.api_id,
-        api_hash=config.api_hash,
-        bot_token=config.control_bot_token,
-        workdir=config.session_dir,
-        workers=4,
-    )
-
+def register_userbot_handlers(app: Client, db: Database, config: Config) -> None:
+    """Register the original Saved Messages automation handlers unchanged in behavior."""
     workflow: AutomationWorkflow | None = None
-    login_state = LoginState()
-    userbot_ready = False
-    logout_requires_restart = False
-    auth_lock = asyncio.Lock()
-
-    async def delete_sensitive_message(message: Any) -> None:
-        # Best effort: OTP/password input should not remain visible in the bot chat.
-        try:
-            await message.delete()
-        except Exception:
-            pass
-
-    async def activate_userbot() -> None:
-        nonlocal workflow, userbot_ready
-        async with auth_lock:
-            if userbot_ready:
-                return
-            app.me = await app.get_me()
-            await app.initialize()
-            workflow = AutomationWorkflow(app, db, config)
-            userbot_ready = True
-            log.info("Personal Telegram account authorized (user_id=%s)", app.me.id)
-            try:
-                await app.send_message(
-                    "me",
-                    "✅ ANIFLIX Userbot started. Send /settings in Saved Messages to configure the three bots.",
-                )
-            except Exception:
-                log.exception("Userbot started but could not send its Saved Messages startup notice")
-
-    async def finish_login(success_message: str) -> None:
-        """Activate the user client and persist a restart-safe session when configured."""
-        await activate_userbot()
-        if render_store.enabled:
-            try:
-                session_string = await app.export_session_string()
-                await asyncio.to_thread(render_store.save_session_and_deploy, session_string)
-            except Exception as exc:
-                log.warning("Could not persist login through Render API (%s)", exc.__class__.__name__)
-                await control_bot.send_message(
-                    config.owner_id,
-                    success_message + "\n\n⚠️ Login works on this running instance, but automatic session saving failed. Check RENDER_API_KEY and RENDER_SERVICE_ID; the session may be lost on a restart.",
-                )
-            else:
-                await control_bot.send_message(
-                    config.owner_id,
-                    success_message + "\n\n✅ Session saved securely in the Render environment. A Render deployment has been queued so future restarts can restore it automatically.",
-                )
-        elif config.session_string:
-            await control_bot.send_message(config.owner_id, success_message + "\n\nYour SESSION_STRING is already configured in Render.")
-        else:
-            await control_bot.send_message(
-                config.owner_id,
-                success_message + "\n\n⚠️ No Render API persistence is configured. The session is currently saved only on this instance. To survive Free Web Service restarts, configure RENDER_API_KEY and RENDER_SERVICE_ID; a paid service can instead use a persistent disk.",
-            )
 
     @app.on_message(filters.private, group=0)
     async def commands_handler(client: Client, message: Any) -> None:
@@ -155,11 +60,15 @@ async def run() -> None:
                 "/setbypass @BotUsername\n"
                 "/setfilestore @BotUsername\n"
                 "/setshortener @BotUsername\n\n"
-                "These settings are saved in SQLite and backed up to Render environment variables when API persistence is enabled."
+                "For a personal-account userbot, settings are text commands rather than bot-style inline buttons."
             )
             return
 
-        setting_commands = {"/setbypass": "bypass", "/setfilestore": "filestore", "/setshortener": "shortener"}
+        setting_commands = {
+            "/setbypass": "bypass",
+            "/setfilestore": "filestore",
+            "/setshortener": "shortener",
+        }
         if command in setting_commands:
             if not argument:
                 await message.reply_text(f"Usage: {command} @BotUsername")
@@ -167,18 +76,8 @@ async def run() -> None:
             try:
                 bot = await resolve_bot(client, argument)
                 username = "@" + (bot.username or argument.lstrip("@"))
-                setting_key = setting_commands[command]
-                db.set_setting(setting_key, username)
-                if render_store.enabled:
-                    try:
-                        await asyncio.to_thread(render_store.set_env_var, setting_env_names[setting_key], username)
-                    except RenderAPIError:
-                        log.warning("Could not mirror %s bot setting to Render environment", setting_key)
-                        await message.reply_text(f"⚠️ {setting_key.title()} Bot saved in SQLite, but Render environment backup failed. It may be lost after a Free instance restart.")
-                    else:
-                        await message.reply_text(f"✅ {setting_key.title()} Bot saved and backed up to Render: {username}")
-                else:
-                    await message.reply_text(f"✅ {setting_key.title()} Bot saved: {username}")
+                db.set_setting(setting_commands[command], username)
+                await message.reply_text(f"✅ {setting_commands[command].title()} Bot saved: {username}")
             except Exception as exc:
                 await message.reply_text(f"❌ Could not save bot: {str(exc)[:500]}")
             return
@@ -194,7 +93,9 @@ async def run() -> None:
             for key, username in names:
                 try:
                     bot = await resolve_bot(client, str(username))
-                    replies = await send_to_bot_and_wait(client, bot, "/start", idle_seconds=3, max_wait_seconds=12)
+                    replies = await send_to_bot_and_wait(
+                        client, bot, "/start", idle_seconds=3, max_wait_seconds=12
+                    )
                     if replies:
                         lines.append(f"✅ {key.title()}: {username} — replied")
                     else:
@@ -206,9 +107,14 @@ async def run() -> None:
 
         if command == "/status":
             import sqlite3
+
             conn = sqlite3.connect(config.database_path)
-            rows = conn.execute("SELECT id,status,step,error FROM jobs ORDER BY id DESC LIMIT 8").fetchall()
-            conn.close()
+            try:
+                rows = conn.execute(
+                    "SELECT id,status,step,error FROM jobs ORDER BY id DESC LIMIT 8"
+                ).fetchall()
+            finally:
+                conn.close()
             if not rows:
                 await message.reply_text("No processing jobs yet.")
             else:
@@ -224,10 +130,13 @@ async def run() -> None:
         if command == "/cancel":
             if workflow:
                 workflow.request_cancel()
-                await message.reply_text("Cancellation requested. The current operation will stop at the next safe checkpoint.")
+                await message.reply_text(
+                    "Cancellation requested. The current operation will stop at the next safe checkpoint."
+                )
             else:
                 await message.reply_text("No active workflow is running.")
             return
+
         await message.reply_text("Unknown command. Send /help for available commands.")
 
     @app.on_message(filters.private, group=1)
@@ -236,7 +145,11 @@ async def run() -> None:
         if not client.me or int(message.chat.id) != int(client.me.id):
             return
         body = message.text or message.caption or ""
-        if body.startswith("/") or not getattr(message, "forward_date", None):
+        if body.startswith("/"):
+            return
+        # Only posts explicitly forwarded into Saved Messages start a workflow.
+        # This also prevents the userbot's own replacement/status messages from looping.
+        if not getattr(message, "forward_date", None):
             return
         if not extract_urls(message):
             return
@@ -244,249 +157,298 @@ async def run() -> None:
             workflow = AutomationWorkflow(client, db, config)
         await workflow.process_post(message)
 
-    async def reply_control(message: Any, content: str) -> None:
-        # Send a fresh bot message rather than replying to user input; login inputs
-        # are deleted best-effort immediately after being read.
-        await control_bot.send_message(config.owner_id, content)
 
-    @control_bot.on_message(filters.private)
+async def start_userbot(config: Config, db: Database) -> Client:
+    """Verify authorization before calling start(), so Render never reaches ainput()."""
+    if not config.session_string:
+        raise RuntimeError("SESSION_STRING is not configured")
+
+    probe = Client(
+        name=f"{config.session_name}_auth_check",
+        api_id=config.api_id,
+        api_hash=config.api_hash,
+        session_string=config.session_string,
+        no_updates=True,
+    )
+    authorized = False
+    try:
+        authorized = await probe.connect()
+    finally:
+        if probe.is_connected:
+            await probe.disconnect()
+
+    if not authorized:
+        raise RuntimeError("The saved Telegram session is not authorized. Use the control bot /login flow.")
+
+    app = Client(
+        name=config.session_name,
+        api_id=config.api_id,
+        api_hash=config.api_hash,
+        session_string=config.session_string,
+        workers=8,
+    )
+    register_userbot_handlers(app, db, config)
+    try:
+        await app.start()
+        me = await app.get_me()
+        log.info("Logged in as %s (id=%s)", me.username or me.first_name, me.id)
+        try:
+            await app.send_message("me", "✅ ANIFLIX Userbot started. Send /settings to configure the three bots.")
+        except Exception:
+            log.warning("Userbot started, but its startup notice could not be sent to Saved Messages")
+        return app
+    except Exception:
+        if app.is_connected:
+            await app.stop()
+        raise
+
+
+async def run_login_control_bot(config: Config) -> None:
+    """Owner-only phone/OTP/2FA login flow, delivered through the control bot's PM."""
+    if not config.control_bot_token:
+        raise ValueError("Set CONTROL_BOT_TOKEN in Render Environment Variables")
+    if config.owner_id <= 0:
+        raise ValueError("Set OWNER_ID to your numeric Telegram user ID")
+
+    control = Client(
+        "aniflix_login_control",
+        api_id=config.api_id,
+        api_hash=config.api_hash,
+        bot_token=config.control_bot_token,
+        no_updates=False,
+    )
+    login_client: Client | None = None
+    login_step: str | None = None
+    phone_number: str | None = None
+    phone_code_hash: str | None = None
+
+    async def delete_secret_message(message: Any) -> None:
+        try:
+            await message.delete()
+        except Exception:
+            # Deletion is best-effort; the code/password is never written to logs.
+            pass
+
+    async def notify_owner(text: str) -> None:
+        await control.send_message(config.owner_id, text)
+
+    async def reset_login() -> None:
+        nonlocal login_client, login_step, phone_number, phone_code_hash
+        if login_client is not None:
+            try:
+                if login_client.is_connected:
+                    await login_client.disconnect()
+            except Exception:
+                log.warning("Could not cleanly close the temporary login session")
+        login_client = None
+        login_step = None
+        phone_number = None
+        phone_code_hash = None
+
+    async def complete_login(message: Any) -> None:
+        nonlocal login_client, login_step, phone_number, phone_code_hash
+        assert login_client is not None
+        session_string = await login_client.export_session_string()
+        await reset_login()
+        await notify_owner("✅ Telegram login verified. Saving the session securely in Render…")
+
+        try:
+            deploy_id = await asyncio.to_thread(
+                persist_session_and_deploy,
+                config.render_api_key,
+                config.render_service_id,
+                session_string,
+            )
+        except RenderAPIError as exc:
+            error = str(exc)
+            if "session was saved in Render" in error:
+                await notify_owner(
+                    "⚠️ Your SESSION_STRING was saved in Render, but automatic redeployment was blocked. "
+                    "Give this Render API key Deploys → Run permission, then manually deploy the service."
+                )
+            else:
+                await notify_owner(
+                    "❌ Render could not save the session. Check RENDER_API_KEY, RENDER_SERVICE_ID, "
+                    "and Environment variables → Write permission. Then send /login again."
+                )
+            log.error("Render session persistence failed: %s", error)
+            return
+
+        suffix = f" Deployment ID: {deploy_id}." if deploy_id else ""
+        await notify_owner(
+            "✅ Session saved in Render and redeployment started. The userbot will start automatically "
+            "with the saved session when the new deployment becomes Live.\n\n"
+            "Do not share your OTP, 2FA password, or SESSION_STRING with anyone." + suffix
+        )
+
+    @control.on_message(filters.private, group=0)
     async def control_handler(client: Client, message: Any) -> None:
-        nonlocal userbot_ready, logout_requires_restart
-        sender = getattr(message, "from_user", None)
-        if not sender or int(sender.id) != config.owner_id or int(message.chat.id) != config.owner_id:
-            # The control bot intentionally gives no details to other users.
+        nonlocal login_client, login_step, phone_number, phone_code_hash
+        if not message.from_user or int(message.from_user.id) != int(config.owner_id):
             return
-        incoming = (message.text or "").strip()
-        if not incoming:
+        if int(message.chat.id) != int(config.owner_id):
             return
 
-        command = incoming.split(maxsplit=1)[0].split("@", 1)[0].lower()
+        raw_text = message.text or ""
+        text = raw_text.strip()
+        command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
+
         if command in {"/start", "/help"}:
-            await reply_control(
-                message,
-                "🔐 ANIFLIX Login Control\n\n"
-                "/login - sign in to your personal Telegram account\n"
-                "/status - check userbot login status\n"
-                "/cancel - cancel an unfinished login\n"
-                "/logout - log out the personal Telegram account\n\n"
-                "Only the configured OWNER_ID can use this bot. Phone number, OTP and 2FA password inputs are deleted best-effort after processing.\n\n"
-                "Security: this control bot receives the login code/password you type here. Use only a bot you created and keep its token private.",
+            await message.reply_text(
+                "ANIFLIX Userbot login control\n\n"
+                "Send /login to authorize your personal Telegram account.\n"
+                "I will ask for your phone number, Telegram OTP, and 2FA password only if enabled.\n"
+                "Send /cancel to stop the login process.\n\n"
+                "Only the configured owner can use this bot."
             )
             return
 
         if command == "/status":
-            if userbot_ready:
-                await reply_control(message, f"✅ Personal account is logged in. User ID: {app.me.id if app.me else 'unknown'}")
-            elif login_state.stage != "idle":
-                labels = {"phone": "waiting for phone number", "code": "waiting for Telegram OTP", "password": "waiting for 2FA password"}
-                await reply_control(message, f"⏳ Login in progress: {labels.get(login_state.stage, login_state.stage)}")
+            if login_step:
+                await message.reply_text(f"Login is waiting for: {login_step}.")
             else:
-                await reply_control(message, "Not logged in. Send /login to authorize your personal Telegram account.")
+                await message.reply_text("No login is in progress. Send /login to begin.")
             return
 
         if command == "/cancel":
-            login_state.reset()
-            if not userbot_ready and app.is_connected:
-                try:
-                    await app.disconnect()
-                except Exception:
-                    pass
-            await reply_control(message, "Login cancelled. Send /login to start again.")
-            return
-
-        if command == "/logout":
-            login_state.reset()
-            if userbot_ready:
-                try:
-                    await app.log_out()
-                    userbot_ready = False
-                    logout_requires_restart = True
-                    if render_store.enabled:
-                        try:
-                            await asyncio.to_thread(render_store.clear_session_and_deploy)
-                        except RenderAPIError:
-                            log.warning("Local logout succeeded but Render SESSION_STRING could not be cleared")
-                            await reply_control(message, "⚠️ The local account logged out, but Render could not clear SESSION_STRING. Remove SESSION_STRING manually from Render Environment before restarting, or it will log back in.")
-                        else:
-                            await reply_control(message, "✅ Personal Telegram account logged out. SESSION_STRING was cleared from Render and a fresh deployment was queued.")
-                    elif config.session_string:
-                        await reply_control(message, "✅ Local logout completed. Also remove SESSION_STRING from Render Environment and redeploy; otherwise the account will log back in.")
-                    else:
-                        await reply_control(message, "✅ Personal Telegram account logged out and its saved session file deleted. Restart the Render service before sending /login again.")
-                except Exception:
-                    log.exception("User account logout failed")
-                    await reply_control(message, "❌ Logout failed. Check the Render logs and try again.")
-            else:
-                if app.is_connected:
-                    try:
-                        await app.disconnect()
-                    except Exception:
-                        pass
-                await reply_control(message, "The personal account is not currently logged in.")
+            await reset_login()
+            await message.reply_text("Login cancelled. No new session was saved.")
             return
 
         if command == "/login":
-            if logout_requires_restart:
-                await reply_control(message, "The previous session was deleted. Restart the Render service once, then send /login again.")
+            if login_client is not None:
+                await message.reply_text("A login is already in progress. Continue it or send /cancel.")
                 return
-            if userbot_ready:
-                await reply_control(message, "✅ Your personal Telegram account is already logged in and the userbot is running.")
+            if not config.render_api_key or not config.render_service_id:
+                await message.reply_text("Set RENDER_API_KEY and RENDER_SERVICE_ID before starting login.")
                 return
+            candidate = Client(
+                "aniflix_pending_login",
+                api_id=config.api_id,
+                api_hash=config.api_hash,
+                in_memory=True,
+                no_updates=True,
+            )
             try:
-                if not app.is_connected:
-                    already_authorized = await app.connect()
-                    if already_authorized:
-                        await activate_userbot()
-                        await reply_control(message, "✅ Existing session restored. Your userbot is running.")
-                        return
-                login_state.reset()
-                login_state.stage = "phone"
-                await reply_control(message, "Enter your personal Telegram phone number with country code. Example: +919876543210")
+                already_authorized = await candidate.connect()
+                if already_authorized:
+                    await candidate.disconnect()
+                    await message.reply_text("This temporary login is already authorized. Send /login again.")
+                    return
             except Exception:
-                log.exception("Could not prepare the personal-account login")
-                await reply_control(message, "❌ Could not connect to Telegram. Check API_ID/API_HASH and try /login again.")
-            return
-
-        if login_state.stage == "idle":
-            await reply_control(message, "Send /login to begin, or /help to see the commands.")
-            return
-
-        if command.startswith("/"):
-            await reply_control(message, "Please send the requested value, or /cancel to stop login.")
-            return
-
-        if login_state.stage == "phone":
-            try:
-                phone = normalize_phone(incoming)
-            except ValueError as exc:
-                await delete_sensitive_message(message)
-                await reply_control(message, str(exc))
+                if candidate.is_connected:
+                    await candidate.disconnect()
+                await message.reply_text("❌ Could not connect to Telegram to begin login. Please try /login again.")
                 return
-            await delete_sensitive_message(message)
-            try:
-                if not app.is_connected:
-                    await app.connect()
-                sent = await app.send_code(phone)
-                login_state.phone = phone
-                login_state.phone_code_hash = sent.phone_code_hash
-                login_state.stage = "code"
-                await reply_control(message, "📩 Telegram sent a login code to your Telegram app or phone. Enter the numeric code here. Your message will be deleted after processing.")
-            except Exception as exc:
-                log.warning("Telegram send-code request failed (%s)", exc.__class__.__name__)
-                login_state.reset()
-                if app.is_connected and not userbot_ready:
-                    try:
-                        await app.disconnect()
-                    except Exception:
-                        pass
-                await reply_control(message, "❌ Telegram could not send a login code. Check the number/country code, wait briefly, and send /login again.")
+            login_client = candidate
+            login_step = "phone number"
+            await message.reply_text(
+                "📱 Send your Telegram phone number in international format, for example +919876543210.\n\n"
+                "Send /cancel to stop. Any phone/OTP/password message is deleted from this chat when possible."
+            )
             return
 
-        if login_state.stage == "code":
-            try:
-                code = normalize_code(incoming)
-            except ValueError as exc:
-                await delete_sensitive_message(message)
-                await reply_control(message, str(exc))
+        if login_client is None or login_step is None:
+            await message.reply_text("Send /login to begin account authorization.")
+            return
+
+        if text.startswith("/"):
+            await message.reply_text("Continue the current login step or send /cancel.")
+            return
+
+        await delete_secret_message(message)
+
+        if login_step == "phone number":
+            normalized = re.sub(r"[\s()\-]", "", text)
+            if not re.fullmatch(r"\+?[1-9]\d{6,14}", normalized):
+                await notify_owner("That phone number does not look valid. Send it in international format, including country code.")
                 return
-            await delete_sensitive_message(message)
+            if not normalized.startswith("+"):
+                normalized = "+" + normalized
             try:
-                await app.sign_in(login_state.phone, login_state.phone_code_hash, code)
-                login_state.reset()
-                await finish_login("🎉 Login successful! Your personal-account userbot is now running on Render.")
-            except Exception as exc:
-                error_name = exc.__class__.__name__
-                if error_name == "SessionPasswordNeeded":
-                    login_state.stage = "password"
-                    await reply_control(message, "🔐 Two-Step Verification is enabled. Enter your Telegram 2FA password.")
-                elif error_name == "PhoneCodeInvalid":
-                    await reply_control(message, "❌ That login code is incorrect. Enter the latest Telegram code again.")
-                elif error_name == "PhoneCodeExpired":
-                    login_state.reset()
-                    try:
-                        await app.disconnect()
-                    except Exception:
-                        pass
-                    await reply_control(message, "⌛ That login code expired. Send /login to request a new one.")
-                else:
-                    log.warning("Telegram sign-in failed (%s)", error_name)
-                    login_state.reset()
-                    try:
-                        await app.disconnect()
-                    except Exception:
-                        pass
-                    await reply_control(message, "❌ Telegram rejected the login attempt. Send /login to restart the login process.")
+                sent_code = await login_client.send_code(normalized)
+            except Exception:
+                await notify_owner("❌ Telegram could not send a login code. Check the number and try /login again.")
+                await reset_login()
+                return
+            phone_number = normalized
+            phone_code_hash = sent_code.phone_code_hash
+            login_step = "OTP"
+            await notify_owner(
+                "🔐 Telegram sent a login code. Send the code here exactly as received.\n"
+                "Do not share it with anyone else."
+            )
             return
 
-        if login_state.stage == "password":
-            password = incoming
-            await delete_sensitive_message(message)
+        if login_step == "OTP":
+            code = re.sub(r"\s+", "", text)
+            if not code or not code.isdigit():
+                await notify_owner("Send only the numeric Telegram login code, or /cancel.")
+                return
             try:
-                await app.check_password(password)
-                login_state.reset()
-                await finish_login("🎉 Two-Step Verification accepted. Login successful; your userbot is running on Render.")
-            except Exception as exc:
-                error_name = exc.__class__.__name__
-                log.warning("Telegram 2FA verification failed (%s)", error_name)
-                if error_name in {"PasswordHashInvalid", "BadRequest"}:
-                    await reply_control(message, "❌ Incorrect 2FA password. Enter it again, or send /cancel to stop.")
-                else:
-                    login_state.reset()
-                    try:
-                        await app.disconnect()
-                    except Exception:
-                        pass
-                    await reply_control(message, "❌ Could not complete 2FA verification. Send /login to restart.")
-            return
-
-    health_server = None
-    try:
-        # Render Web Services require an HTTP listener. Local runs without PORT skip it.
-        health_server = await start_health_server(os.getenv("PORT"))
-        await control_bot.start()
-        log.info("Login control bot started")
-
-        # connect() does not prompt. If the session is not authorized, login is completed
-        # later through the private control bot chat instead of Render's non-interactive shell.
-        try:
-            is_authorized = await app.connect()
-            if is_authorized:
-                await activate_userbot()
-                log.info("Restored the saved personal-account session")
-            else:
-                log.info("Personal account is not authorized; waiting for /login in the control bot")
-                try:
-                    await control_bot.send_message(
-                        config.owner_id,
-                        "🔐 ANIFLIX is online but your personal account is not logged in. Open this bot and send /login.",
+                signed_in = await login_client.sign_in(phone_number, phone_code_hash, code)
+                # Pyrogram returns False or TermsOfService when Telegram requires
+                # a new-account sign-up rather than authorizing an existing account.
+                if not hasattr(signed_in, "is_bot"):
+                    await notify_owner(
+                        "❌ Telegram did not authorize this as an existing account. "
+                        "This login flow supports signing in to an existing account only."
                     )
-                except Exception:
-                    # Telegram bots cannot initiate a private conversation until the owner
-                    # opens the bot and presses Start. The service should still stay alive.
-                    log.info("Owner has not opened the control bot chat yet")
-        except Exception as exc:
-            log.warning("Could not restore the saved user session (%s); use /login in the control bot", exc.__class__.__name__)
-            if app.is_connected:
-                try:
-                    await app.disconnect()
-                except Exception:
-                    pass
-            try:
-                await control_bot.send_message(config.owner_id, "⚠️ Saved session could not be restored. Send /login here to sign in again.")
+                    await reset_login()
+                    return
+            except SessionPasswordNeeded:
+                login_step = "2FA password"
+                await notify_owner("🔒 Two-step verification is enabled. Send your Telegram 2FA password here.")
+                return
             except Exception:
-                log.info("Owner has not opened the control bot chat yet")
+                await notify_owner("❌ That login code was not accepted or has expired. Send /login to restart.")
+                await reset_login()
+                return
+            await complete_login(message)
+            return
 
+        if login_step == "2FA password":
+            try:
+                await login_client.check_password(raw_text)
+            except Exception:
+                await notify_owner("❌ The 2FA password was not accepted. Send it again, or /cancel.")
+                return
+            await complete_login(message)
+
+    await control.start()
+    log.info("Login control bot is ready; waiting for owner /login")
+    try:
         await idle()
     finally:
-        if health_server is not None:
-            health_server.close()
-            await health_server.wait_closed()
-        if app.is_initialized:
+        await reset_login()
+        if control.is_connected:
+            await control.stop()
+
+
+async def run() -> None:
+    config = Config.from_env()
+    logging.basicConfig(
+        level=getattr(logging, config.log_level, logging.INFO),
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    db = Database(config.database_path)
+    app: Client | None = None
+    try:
+        if config.session_string:
+            try:
+                app = await start_userbot(config, db)
+                await idle()
+                return
+            except Exception as exc:
+                log.error(
+                    "Saved user session could not start (%s). Falling back to the private login bot.",
+                    type(exc).__name__,
+                )
+
+        await run_login_control_bot(config)
+    finally:
+        if app is not None and app.is_connected:
             await app.stop()
-        elif app.is_connected:
-            await app.disconnect()
-        if control_bot.is_initialized:
-            await control_bot.stop()
         db.close()
 
 
