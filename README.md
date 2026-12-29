@@ -4,7 +4,7 @@ A Telegram **personal-account** automation project controlled by a separate priv
 
 ## Render deployment — Free Web Service
 
-This project supports a Render **Web Service** so it can run on Render's Free plan. The app exposes a small `/health` HTTP endpoint on Render's `PORT`; it does not expose your Telegram account or bot controls over HTTP. Set Render's optional Health Check Path to `/health`.
+This project supports a Render **Web Service** so it can run on Render's Free plan. The app exposes `/health` and a private, expiring HTTPS login page on Render's `PORT`. The login form is accessible only through a random owner-issued link. Set Render's optional Health Check Path to `/health`.
 
 **Build Command**
 
@@ -28,7 +28,6 @@ API_HASH=your_api_hash
 CONTROL_BOT_TOKEN=your_botfather_token
 OWNER_ID=your_numeric_telegram_user_id
 SESSION_NAME=aniflix_userbot
-SESSION_DIR=data/sessions
 DATABASE_PATH=data/userbot.sqlite3
 SESSION_STRING=
 ```
@@ -56,22 +55,23 @@ RENDER_SERVICE_ID=srv-xxxxxxxxxxxxxxxxxxxx
 - When you save `/setbypass`, `/setfilestore` or `/setshortener`, each value is also mirrored to `ANIFLIX_BYPASS_BOT`, `ANIFLIX_FILESTORE_BOT` or `ANIFLIX_SHORTENER_BOT` in Render. They are restored into SQLite on the next start.
 - Render's environment-variable update endpoint does not automatically deploy changes; the app explicitly triggers a deployment after saving the login session. Bot-setting mirrors do not trigger a deployment.
 
-If `RENDER_API_KEY` and `RENDER_SERVICE_ID` are omitted, login still works for the current running instance, but the session and SQLite settings can be lost when Render restarts or spins the service down. For durable SQLite job history and session files without Render API mirroring, use a paid Render service with a persistent disk. A paid Background Worker can use the same Build and Start Commands; mount its disk at `/var/data` and set `SESSION_DIR=/var/data/sessions` and `DATABASE_PATH=/var/data/userbot.sqlite3`.
+The webpage login requires `RENDER_API_KEY` and `RENDER_SERVICE_ID` so the verified session can be saved before the service redeploys. The SQLite database on Render Free remains ephemeral. For durable SQLite job history and session files without Render API mirroring, use a paid Render service with a persistent disk. A paid Background Worker can use the same Build and Start Commands; mount its disk at `/var/data` and set `SESSION_DIR=/var/data/sessions` and `DATABASE_PATH=/var/data/userbot.sqlite3`.
 
 The SQLite database on the Free Web Service is ephemeral. Bot usernames are mirrored to Render environment variables when API persistence is enabled, but detailed job history/checkpoints are not durable across a fresh instance.
 
-## Create the login control bot from your phone
+## Secure webpage login from your iPhone
 
-1. Open [@BotFather](https://t.me/BotFather) in Telegram and create a new bot with `/newbot`.
-2. Copy its token into Render as `CONTROL_BOT_TOKEN`. Do not post the token in chats or commit it to GitHub.
-3. Find your numeric Telegram user ID using a trusted ID lookup bot and set it as `OWNER_ID`.
-4. Add the variables above and deploy the service.
-5. Open your new control bot in a private chat and press **Start**.
-6. Send `/login`. Enter your personal Telegram phone number with country code, then the login code Telegram sends to your already-authorized Telegram app/phone. Enter your 2FA password only if requested.
-7. The bot confirms login. With Render API persistence configured, it stores the session in Render and queues a deployment so future starts restore it automatically.
+1. Open [@BotFather](https://t.me/BotFather) and create your private control bot with `/newbot`.
+2. Add its token to Render as `CONTROL_BOT_TOKEN`; set your numeric Telegram ID as `OWNER_ID`.
+3. Add `RENDER_API_KEY` and `RENDER_SERVICE_ID` so the verified session can be saved to the service and redeployed.
+4. Deploy the Render **Web Service**. Keep Build Command `pip install -r requirements.txt` and Start Command `python main.py`.
+5. Open your control bot in a private chat, press **Start**, and send `/login`.
+6. Open the private HTTPS link in Safari. Enter your phone number, then the Telegram OTP. If requested, enter your 2FA password on the same webpage.
+7. After Telegram authorizes the account, the app saves `SESSION_STRING` to the Render service environment and starts a deployment.
 
-The login control bot accepts commands only from the numeric `OWNER_ID` in a private chat. Phone-number, OTP and 2FA input messages are deleted best-effort after processing and are not written to the database or logs. **Important:** the phone number, OTP and 2FA password are still sent through Telegram to the control bot you created. Use only your own bot. Never share your OTP, 2FA password, BotFather token, Render API key, session file, or session string with anyone.
+The webpage link is random, private, and expires after 15 minutes. `/cancel` invalidates it. The page requires HTTPS, uses a CSRF check, limits failed code/password attempts, and does not write OTPs or 2FA passwords to logs or SQLite. OTP input accepts both spaced and unspaced digits (for example, `8 9 0 3 5` or `89035`).
 
+**Important:** This is a custom webpage hosted by your Render service, not an official Telegram website. Open it only from the private link sent by your own control bot and verify that the address is your `*.onrender.com` HTTPS service. Never share the link, OTP, 2FA password, BotFather token, Render API key, or session string. A webpage does not bypass Telegram's own login/security checks; Telegram can still reject an authorization attempt.
 ## Configure the three automation bots
 
 After personal-account login succeeds, open **Saved Messages** and send:
