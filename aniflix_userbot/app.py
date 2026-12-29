@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 def register_userbot_handlers(app: Client, db: Database, config: Config) -> None:
     """Register the original Saved Messages automation handlers unchanged in behavior."""
     workflow: AutomationWorkflow | None = None
+    file_batch_tasks: dict[int, asyncio.Task] = {}
+    file_batch_versions: dict[int, int] = {}
 
     @app.on_message(filters.private, group=0)
     async def commands_handler(client: Client, message: Any) -> None:
@@ -43,7 +45,7 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 "/testbots - test all configured bots\n"
                 "/status - show recent job status\n"
                 "/cancel - request cancellation of the active job\n\n"
-                "Forward one post containing the source link to Saved Messages to start processing."
+                "Forward a post with its source link to Saved Messages. Tap the bypass link the userbot sends, then forward the downloaded files back to Saved Messages in order. The userbot will store them and generate the shortened link."
             )
             return
 
@@ -154,6 +156,52 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
         if workflow is None:
             workflow = AutomationWorkflow(client, db, config)
         await workflow.process_post(message)
+
+    @app.on_message(filters.private & filters.media, group=2)
+    async def saved_files_handler(client: Client, message: Any) -> None:
+        """Collect only files the owner forwards into Saved Messages for a pending job."""
+        nonlocal workflow
+        if not client.me or int(message.chat.id) != int(client.me.id):
+            return
+        if not getattr(message, "forward_date", None):
+            return
+        from .telegram_ops import message_has_media
+        if not message_has_media(message):
+            return
+        pending = db.get_waiting_job()
+        if not pending:
+            return
+        data = pending.get("data", {})
+        if int(message.id) <= int(data.get("files_after_id", 0)):
+            return
+        job_id = int(pending["id"])
+        db.add_job_file(job_id, int(message.chat.id), int(message.id))
+        file_batch_versions[job_id] = file_batch_versions.get(job_id, 0) + 1
+
+        current = file_batch_tasks.get(job_id)
+        if current and not current.done():
+            return
+
+        async def finish_batch() -> None:
+            nonlocal workflow
+            # Wait until the owner has finished forwarding the batch; restart the
+            # quiet-period timer whenever another forwarded media message arrives.
+            while True:
+                version = file_batch_versions.get(job_id, 0)
+                await asyncio.sleep(max(3, min(config.bot_idle_seconds, 10)))
+                if version == file_batch_versions.get(job_id, 0):
+                    break
+            rows = db.get_job_files(job_id)
+            if not rows:
+                return
+            await client.send_message("me", f"📥 Job #{job_id}: detected {len(rows)} forwarded file(s). Starting File Store upload...")
+            if workflow is None:
+                workflow = AutomationWorkflow(client, db, config)
+            await workflow.process_saved_files(job_id)
+            file_batch_tasks.pop(job_id, None)
+            file_batch_versions.pop(job_id, None)
+
+        file_batch_tasks[job_id] = asyncio.create_task(finish_batch())
 
 
 async def start_userbot(config: Config, db: Database) -> Client:
