@@ -75,7 +75,10 @@ class AutomationWorkflow:
                     stop_after_media_idle=True,
                 )
                 self._check_cancel()
-                bypass_url = find_first_new_url(bypass_messages, excluded={old_url})
+                # Prefer the Telegram bot deep link explicitly labelled "Bypassed Link".
+                # Bypass replies often contain both "Original Link" and "Bypassed Link";
+                # selecting the first unfamiliar URL can choose the wrong one.
+                bypass_url = self._find_bypassed_link(bypass_messages, old_url)
                 # Some bypass bots deliver media directly instead of returning a URL.
                 direct_media = [m for m in bypass_messages if message_has_media(m)]
                 if direct_media:
@@ -188,21 +191,53 @@ class AutomationWorkflow:
             finally:
                 self.cancel_event.clear()
 
+    @staticmethod
+    def _find_bypassed_link(messages: list[Any], original_url: str) -> str | None:
+        """Choose the actual Telegram deep link from a bypass bot's result."""
+        candidates: list[tuple[bool, str]] = []
+        for message in messages:
+            body = (getattr(message, "text", None) or getattr(message, "caption", None) or "")
+            urls = extract_urls(message)
+            labelled_bypass = "bypassed link" in body.lower() or "bypass link" in body.lower()
+            for url in urls:
+                if url.rstrip("/") == original_url.rstrip("/"):
+                    continue
+                target = parse_telegram_target(url)
+                if target.kind == "bot_start" and target.username and target.payload:
+                    candidates.append((labelled_bypass, url))
+        # A URL in the explicitly labelled result wins; otherwise any bot start
+        # link is preferred over unrelated links in a footer or status text.
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return candidates[0][1]
+        return find_first_new_url(messages, excluded={original_url})
+
     async def _collect_from_bypass_result(self, url: str) -> tuple[list[Any], int]:
         target = parse_telegram_target(url)
         if target.kind == "bot_start" and target.username and target.payload:
             bot = await self.client.get_users(target.username)
             if not getattr(bot, "is_bot", False):
                 raise WorkflowError(f"The bypass result points to @{target.username}, which is not a bot.")
+            # Opening https://t.me/<bot>?start=<payload> in Telegram is equivalent
+            # to sending this /start command from the logged-in account.
             baseline = await latest_message_id(self.client, int(bot.id))
-            await self.client.send_message(int(bot.id), f"/start {target.payload}")
+            await safe_telegram_call(
+                lambda: self.client.send_message(int(bot.id), f"/start {target.payload}")
+            )
             replies = await collect_bot_messages(
                 self.client, int(bot.id), int(bot.id), baseline,
                 idle_seconds=self.config.source_idle_seconds,
                 max_wait_seconds=self.config.source_max_wait_seconds,
                 stop_after_media_idle=True,
             )
-            return [m for m in replies if message_has_media(m)], int(bot.id)
+            media = [m for m in replies if message_has_media(m)]
+            if not media:
+                raise WorkflowError(
+                    f"Opened the bypassed link for @{target.username}, but no files arrived "
+                    f"within {self.config.source_max_wait_seconds} seconds. Check whether "
+                    "the destination bot requires a button, subscription, or manual confirmation."
+                )
+            return media, int(bot.id)
         if target.kind == "message":
             chat_id: int | str = target.chat_id if target.chat_id is not None else str(target.username)
             try:
