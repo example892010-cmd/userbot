@@ -134,9 +134,13 @@ class AutomationWorkflow:
                 file_store = await self._bot("filestore")
                 baseline = await latest_message_id(self.client, int(file_store.id))
                 await safe_telegram_call(lambda: self.client.send_message(int(file_store.id), "/getlink"))
-                await asyncio.sleep(2)  # Let the File Store bot enter its receive-files mode.
-                await self.client.send_message("me", f"📦 Job #{job_id}: forwarding {len(source_messages)} files in order to @{file_store.username}...")
-                for row in self.db.get_job_files(job_id):
+                await asyncio.sleep(0.4)  # Briefly allow /getlink mode to initialize.
+                total_files = len(source_messages)
+                progress_message = await self.client.send_message(
+                    "me", self._progress_text(job_id, "File Store", 0, total_files, "Starting upload..."),
+                    disable_web_page_preview=True,
+                )
+                for file_index, row in enumerate(self.db.get_job_files(job_id), start=1):
                     self._check_cancel()
                     if row["status"] == "sent":
                         continue
@@ -150,11 +154,18 @@ class AutomationWorkflow:
                     if not forwarded:
                         raise WorkflowError(f"Forwarding failed for source message {row['source_message_id']}.")
                     self.db.mark_file_forwarded(int(row["id"]), int(forwarded.id))
-                    await asyncio.sleep(0.25)
+                    await self._update_progress(
+                        progress_message, job_id, "File Store", file_index, total_files,
+                        f"Stored file {file_index}/{total_files}",
+                    )
+                    await asyncio.sleep(0.15)
 
                 self._check_cancel()
                 self.db.update_job(job_id, step="generate")
-                await asyncio.sleep(2)  # Let the File Store bot finish processing the batch.
+                await self._update_progress(
+                    progress_message, job_id, "File Store", total_files, total_files,
+                    "Files sent. Waiting for Generate Link...",
+                )
                 store_replies = await collect_bot_messages(
                     self.client, int(file_store.id), int(file_store.id), baseline,
                     idle_seconds=self.config.bot_idle_seconds,
@@ -193,7 +204,19 @@ class AutomationWorkflow:
                     raise WorkflowError("The File Store bot did not provide a generated batch URL. Check its /getlink response and Generate Link button.")
 
                 self.db.update_job(job_id, step="shorten", data={"source_chat_id": source_chat_id, "file_count": len(source_messages), "generated_url": generated_url})
+                await self._update_progress(
+                    progress_message, job_id, "File Store", total_files, total_files,
+                    "Batch link generated successfully.",
+                )
+                await self._update_progress(
+                    progress_message, job_id, "Shortener", 0, 1,
+                    "Sending generated link...",
+                )
                 shortener = await self._bot("shortener")
+                await self._update_progress(
+                    progress_message, job_id, "Shortener", 0, 1,
+                    f"Waiting for @{shortener.username} to return the shortened link...",
+                )
                 shortener_replies = await send_to_bot_and_wait(
                     self.client, shortener, generated_url,
                     idle_seconds=self.config.bot_idle_seconds,
@@ -206,12 +229,20 @@ class AutomationWorkflow:
 
                 self._check_cancel()
                 self.db.update_job(job_id, step="edit", new_url=shortened_url)
+                await self._update_progress(
+                    progress_message, job_id, "Shortener", 1, 1,
+                    "Shortened link received. Sending the edited post to Saved Messages...",
+                )
                 await self._replace_original_post(original, old_url, shortened_url)
                 self.db.update_job(job_id, status="completed", step="done", new_url=shortened_url)
+                await self._update_progress(
+                    progress_message, job_id, "Completed", 1, 1,
+                    "Edited post sent to Saved Messages successfully.",
+                )
                 try:
                     await safe_telegram_call(lambda: self.client.send_message(
                         "me",
-                        f"✅ Job #{job_id} completed.\nFiles: {len(source_messages)}\nNew link: {shortened_url}",
+                        f"✅ Job #{job_id} completed.\nFiles: {len(source_messages)}\nEdited post sent above.\nNew link: {shortened_url}",
                         disable_web_page_preview=True,
                     ))
                 except Exception:
@@ -227,6 +258,25 @@ class AutomationWorkflow:
                 self.manual_file_queue = None
                 self.manual_files_finished = False
                 self.cancel_event.clear()
+
+    @staticmethod
+    def _progress_text(job_id: int, stage: str, done: int, total: int, detail: str) -> str:
+        total = max(1, int(total))
+        done = max(0, min(int(done), total))
+        filled = int((done / total) * 10)
+        bar = "█" * filled + "░" * (10 - filled)
+        percent = int((done / total) * 100)
+        return f"⏳ Job #{job_id}\n{stage}: [{bar}] {percent}% ({done}/{total})\n{detail}"
+
+    async def _update_progress(self, message: Any, job_id: int, stage: str, done: int, total: int, detail: str) -> None:
+        text = self._progress_text(job_id, stage, done, total, detail)
+        try:
+            await safe_telegram_call(lambda: self.client.edit_message_text(
+                "me", int(message.id), text, disable_web_page_preview=True,
+            ))
+        except Exception:
+            # Keep the workflow running even if Telegram refuses a progress edit.
+            log.debug("Could not update progress message for job %s", job_id, exc_info=True)
 
     async def _collect_from_bypass_result(self, url: str) -> tuple[list[Any], int]:
         target = parse_telegram_target(url)
@@ -272,40 +322,27 @@ class AutomationWorkflow:
         entities = original.caption_entities if is_caption else original.entities
         new_text, new_entities = replace_url_in_text(text, entities, old_url, new_url)
         if new_text == text and all(getattr(e, "url", None) != new_url for e in new_entities):
-            raise WorkflowError("Could not locate the original URL in the post's text or embedded-link entities. Original post was not changed.")
+            raise WorkflowError("Could not locate the original URL in the post's text or embedded-link entities. No edited post was sent.")
 
-        # A forwarded post isn't editable in-place by the recipient. Rebuild it in Saved Messages.
-        is_own_non_forwarded = bool(
-            getattr(original, "from_user", None)
-            and getattr(original.from_user, "is_self", False)
-            and not getattr(original, "forward_date", None)
-        )
-        if is_own_non_forwarded:
-            if is_caption:
-                await original.edit_caption(caption=new_text, caption_entities=new_entities, parse_mode=None)
-            else:
-                await original.edit_text(text=new_text, entities=new_entities, parse_mode=None, disable_web_page_preview=True)
-            return
-
-        chat_id = int(original.chat.id)
-        if is_caption:
+        # Always send a fresh edited copy to Saved Messages as the final result.
+        # Keep the source/original message intact so the user can compare it.
+        if is_caption or message_has_media(original):
             replacement = await safe_telegram_call(lambda: self.client.copy_message(
-                chat_id=chat_id,
-                from_chat_id=chat_id,
+                chat_id="me",
+                from_chat_id=int(original.chat.id),
                 message_id=int(original.id),
-                caption=new_text,
-                caption_entities=new_entities,
+                caption=new_text if is_caption else None,
+                caption_entities=new_entities if is_caption else None,
                 parse_mode=None,
             ))
         else:
             replacement = await safe_telegram_call(lambda: self.client.send_message(
-                chat_id=chat_id,
+                chat_id="me",
                 text=new_text,
                 entities=new_entities,
                 parse_mode=None,
                 disable_web_page_preview=True,
             ))
         if not replacement:
-            raise WorkflowError("Could not create the updated replacement post; the original was kept.")
-        # Delete only after replacement was successfully sent.
-        await self.client.delete_messages(chat_id, int(original.id))
+            raise WorkflowError("Could not send the edited post to Saved Messages; the original was kept.")
+

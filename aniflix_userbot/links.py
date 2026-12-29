@@ -95,64 +95,47 @@ def parse_telegram_target(url: str) -> TelegramTarget:
 
 
 def replace_url_in_text(text: str, entities: Iterable[Any] | None, old_url: str, new_url: str):
-    """Return updated text and cloned Pyrogram entities without losing formatting."""
+    """Replace the visible URL and any matching hidden text-link target.
+
+    Telegram text_link entities can display a URL while pointing somewhere else.
+    Updating only the entity target leaves stale URL text in Saved Messages, so
+    this updates both representations and adjusts UTF-16 entity offsets.
+    """
     from pyrogram.types import MessageEntity
 
     entities = list(entities or [])
+    index = text.find(old_url)
+    matched_visible = old_url
+
+    updated = text
+    delta = 0
+    old_start16 = old_len16 = 0
+    if index >= 0:
+        updated = text[:index] + new_url + text[index + len(matched_visible):]
+        old_start16 = len(text[:index].encode("utf-16-le")) // 2
+        old_len16 = len(matched_visible.encode("utf-16-le")) // 2
+        new_len16 = len(new_url.encode("utf-16-le")) // 2
+        delta = new_len16 - old_len16
+
     cloned = []
-    hidden_link_updated = False
     for entity in entities:
         kind = _entity_type_name(entity)
-        kwargs = {
-            "type": entity.type,
-            "offset": int(entity.offset),
-            "length": int(entity.length),
-        }
+        start = int(entity.offset)
+        length = int(entity.length)
+        kwargs = {"type": entity.type, "offset": start, "length": length}
         for field in ("url", "user", "language", "custom_emoji_id"):
             value = getattr(entity, field, None)
             if value is not None:
                 kwargs[field] = value
-        if "text_link" in kind and getattr(entity, "url", None) == old_url and not hidden_link_updated:
+
+        if "text_link" in kind and getattr(entity, "url", None) == old_url:
             kwargs["url"] = new_url
-            hidden_link_updated = True
+        if index >= 0:
+            end = start + length
+            if start >= old_start16 + old_len16:
+                kwargs["offset"] = start + delta
+            elif end > old_start16:
+                kwargs["length"] = max(0, length + delta)
         cloned.append(MessageEntity(**kwargs))
 
-    if hidden_link_updated:
-        return text, cloned
-
-    index = text.find(old_url)
-    if index < 0:
-        # Some entities normalize URLs (for example, adding a trailing slash).
-        for entity in entities:
-            if "text_link" in _entity_type_name(entity):
-                continue
-            start16 = int(entity.offset)
-            length16 = int(entity.length)
-            raw = text.encode("utf-16-le")[(start16 * 2):((start16 + length16) * 2)]
-            try:
-                candidate = raw.decode("utf-16-le")
-            except UnicodeDecodeError:
-                continue
-            if candidate:
-                index = text.find(candidate)
-                if index >= 0:
-                    old_url = candidate
-                    break
-    if index < 0:
-        return text, cloned
-
-    updated = text[:index] + new_url + text[index + len(old_url):]
-    old_start16 = len(text[:index].encode("utf-16-le")) // 2
-    old_len16 = len(old_url.encode("utf-16-le")) // 2
-    new_len16 = len(new_url.encode("utf-16-le")) // 2
-    delta = new_len16 - old_len16
-    adjusted = []
-    for entity in cloned:
-        start = int(entity.offset)
-        end = start + int(entity.length)
-        if start >= old_start16 + old_len16:
-            entity.offset = start + delta
-        elif end > old_start16 + old_len16:
-            entity.length = int(entity.length) + delta
-        adjusted.append(entity)
-    return updated, adjusted
+    return updated, cloned

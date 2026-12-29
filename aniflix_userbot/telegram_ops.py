@@ -58,8 +58,10 @@ async def collect_bot_messages(
     stop_on_url: bool = False,
     stop_after_media_idle: bool = False,
     stop_on_generate_button: bool = False,
+    exclude_urls: set[str] | None = None,
 ) -> list[Any]:
     """Poll new bot messages, paging history so large file batches aren't truncated."""
+    exclude_urls = exclude_urls or set()
     started = time.monotonic()
     last_new = started
     found: dict[int, Any] = {}
@@ -93,14 +95,17 @@ async def collect_bot_messages(
             last_new = now
         if found:
             ordered = [found[k] for k in sorted(found)]
-            has_url = any(extract_urls(m) for m in ordered)
+            has_url = any(url not in exclude_urls for m in ordered for url in extract_urls(m))
             has_media = any(message_has_media(m) for m in ordered)
             has_generate = any(_has_generate_link_button(m) for m in ordered)
-            if stop_on_url and has_url and now - last_new >= min(2, idle_seconds):
+            # A URL is the completion signal for the shortener; do not wait for
+            # an additional idle window after the bot has returned it.
+            if stop_on_url and has_url:
                 break
             if stop_after_media_idle and has_media and now - last_new >= idle_seconds:
                 break
-            if stop_on_generate_button and has_generate and now - last_new >= min(2, idle_seconds):
+            # Click as soon as the Generate Link button is visible.
+            if stop_on_generate_button and has_generate:
                 break
             if not (stop_on_url or stop_after_media_idle or stop_on_generate_button) and now - last_new >= idle_seconds:
                 break
@@ -141,6 +146,7 @@ async def send_to_bot_and_wait(
         stop_on_url=stop_on_url,
         stop_after_media_idle=stop_after_media_idle,
         stop_on_generate_button=stop_on_generate_button,
+        exclude_urls={text} if text.startswith(("http://", "https://")) else set(),
     )
 
 
