@@ -138,6 +138,19 @@ class AnimeAutoPostTests(unittest.TestCase):
         self.assertEqual(info.audio, "TAMIL")
         self.assertEqual(info.extension, "mkv")
 
+    def test_compact_s19e408_format_parses_and_groups_all_qualities(self):
+        names = [
+            "Naruto_Shippuden_Tamil_S19E408_Tamil_480p_@Toonworld4all_Tamil.mkv",
+            "Naruto_Shippuden_Tamil_S19E408_Tamil_720p_@Toonworld4all_Tamil.mkv",
+            "Naruto_Shippuden_Tamil_S19E408_Tamil_1080p_@Toonworld4all_Tamil.mkv",
+        ]
+        parsed = [parse_file_name(name) for name in names]
+        self.assertEqual({item.group_key for item in parsed}, {parsed[0].group_key})
+        self.assertEqual(parsed[0].season, "19")
+        self.assertEqual(parsed[0].episode, "408")
+        self.assertEqual(parsed[0].title, "Naruto Shippuden")
+        self.assertEqual([item.quality for item in parsed], ["480p", "720p", "1080p"])
+
     def test_three_qualities_share_the_same_episode_key(self):
         names = [
             "Show S1 Ep04 [480p] [TAMIL].mkv",
