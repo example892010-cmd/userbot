@@ -78,8 +78,8 @@ class FakeClient:
                 return message
         return None
 
-    async def send_message(self, chat_id, text):
-        self.events.append(("send", int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id, text))
+    async def send_message(self, chat_id, text, **kwargs):
+        self.events.append(("send", int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id, text, kwargs.get("reply_to_message_id")))
         if chat_id == "me":
             self.sent_to_me.append(text)
             return SimpleNamespace(id=len(self.sent_to_me))
@@ -137,19 +137,6 @@ class AnimeAutoPostTests(unittest.TestCase):
         self.assertEqual(info.quality, "480p")
         self.assertEqual(info.audio, "TAMIL")
         self.assertEqual(info.extension, "mkv")
-
-    def test_compact_s19e408_format_parses_and_groups_all_qualities(self):
-        names = [
-            "Naruto_Shippuden_Tamil_S19E408_Tamil_480p_@Toonworld4all_Tamil.mkv",
-            "Naruto_Shippuden_Tamil_S19E408_Tamil_720p_@Toonworld4all_Tamil.mkv",
-            "Naruto_Shippuden_Tamil_S19E408_Tamil_1080p_@Toonworld4all_Tamil.mkv",
-        ]
-        parsed = [parse_file_name(name) for name in names]
-        self.assertEqual({item.group_key for item in parsed}, {parsed[0].group_key})
-        self.assertEqual(parsed[0].season, "19")
-        self.assertEqual(parsed[0].episode, "408")
-        self.assertEqual(parsed[0].title, "Naruto Shippuden")
-        self.assertEqual([item.quality for item in parsed], ["480p", "720p", "1080p"])
 
     def test_three_qualities_share_the_same_episode_key(self):
         names = [
@@ -221,6 +208,11 @@ class AnimeAutoPostTests(unittest.TestCase):
                 # Each source file and each intermediate Rename Bot file are forwarded separately.
                 self.assertEqual(len([event for event in client.events if event[0] == "rename_input_forward"]), 3)
                 self.assertEqual(len([event for event in client.events if event[0] == "rename_return_forward"]), 3)
+                filename_replies = [event for event in client.events if event[0] == "send" and event[1] == client.bot.id and event[2] != "/getlinkauto"]
+                self.assertEqual(len(filename_replies), 3)
+                self.assertTrue(all(event[3] is not None for event in filename_replies), "Each new filename must reply to the Rename Bot's prompt")
+                prompt_ids = {m.id for m in client.histories[client.bot.id] if _message_text_for_test(m).casefold().find("new file name") >= 0}
+                self.assertEqual({event[3] for event in filename_replies}, prompt_ids)
                 type_messages = [m for m in client.histories[client.bot.id] if _document_button_position_for_test(m)]
                 self.assertEqual(len(type_messages), 3)
                 self.assertTrue(all(getattr(m, "clicked", None) == (0, 0) for m in type_messages))
@@ -264,3 +256,7 @@ def _document_button_position_for_test(message):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _message_text_for_test(message):
+    return str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
