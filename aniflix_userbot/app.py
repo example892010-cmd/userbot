@@ -92,7 +92,8 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 "/done - finish forwarding Project 1 files and start the upload\n"
                 "/cancel - request cancellation of the active Project 1 job\n\n"
                 "Project 1: forward a post containing the source link to Saved Messages, manually complete bypass, then send /done.\n"
-                "Project 2: send exactly 3 original anime files to the configured Anime File Channel. No start command is needed."
+                "Project 2: send exactly 3 original anime files to the configured Anime File Channel. No start command is needed.\n"
+                "/batch2 - open a separate second 3-file collection in that Anime File Channel while Batch 1 is processing."
             )
             return
 
@@ -113,7 +114,8 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                 "/setanimechannel -100ChannelID\n"
                 "/setrenamebot @BotUsername\n"
                 "/setrenameformat {title} S{season} Ep{episode} [{quality}] [{audio}].{extension}\n\n"
-                "Project 2 starts automatically after 3 files arrive in the configured Anime File Channel."
+                "Project 2 starts automatically after 3 files arrive in the configured Anime File Channel.\n"
+                "Use /batch2 inside that channel to collect a separate second batch."
             )
             return
 
@@ -279,6 +281,26 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
             return
         await workflow.process_post(message)
 
+
+    @app.on_message(filters.text, group=2)
+    async def anime_batch_command_handler(client: Client, message: Any) -> None:
+        # /batch2 is intentionally scoped to the configured Anime File Channel;
+        # the Saved Messages Project 1 command handler remains unchanged.
+        configured_channel = db.get_setting("anime_channel")
+        if not configured_channel or str(message.chat.id) != str(configured_channel):
+            return
+        body = (message.text or "").strip()
+        if not body.startswith("/"):
+            return
+        command = body.split(maxsplit=1)[0].split("@", 1)[0].lower()
+        if command != "/batch2":
+            return
+        try:
+            response = await anime_auto_poster.start_batch2(int(message.chat.id))
+            await message.reply_text(response)
+        except Exception:
+            log.exception("Could not start Anime Auto-Post Batch 2")
+            await message.reply_text("❌ Could not start Batch 2. Check the Anime File Channel configuration and try again.")
 
     @app.on_message(filters.media, group=2)
     async def anime_file_channel_handler(client: Client, message: Any) -> None:
