@@ -31,6 +31,23 @@ def _forwarded_channel_chat(message: Any) -> Any | None:
     return None
 
 
+async def _resolve_channel_chat(client: Client, target: int | str) -> Any:
+    """Resolve a channel from the logged-in account's dialogs before get_chat().
+
+    Pyrogram can raise ``Peer id invalid`` for a valid private-channel ID when
+    that peer's access hash has not yet been loaded into the session cache.
+    Refreshing dialogs both warms that cache and lets us reuse the known Chat.
+    """
+    numeric_id = int(target) if isinstance(target, int) or str(target).lstrip("-").isdigit() else None
+    if numeric_id is not None:
+        async for dialog in client.get_dialogs():
+            chat = getattr(dialog, "chat", None)
+            if chat is not None and int(getattr(chat, "id", 0)) == numeric_id:
+                return chat
+    # Usernames and already-cached peers can be resolved directly.
+    return await client.get_chat(target)
+
+
 async def _handle_done_command(workflow: AutomationWorkflow | None, message: Any) -> None:
     """Handle /done in the logged-in account's Saved Messages chat."""
     if workflow is None or not workflow.finish_manual_files():
@@ -122,7 +139,7 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
             try:
                 if argument:
                     target: int | str = int(argument) if argument.lstrip("-").isdigit() else argument
-                    chat = await client.get_chat(target)
+                    chat = await _resolve_channel_chat(client, target)
                 else:
                     forwarded_chat = _forwarded_channel_chat(message)
                     if forwarded_chat is None:
@@ -132,7 +149,7 @@ def register_userbot_handlers(app: Client, db: Database, config: Config) -> None
                             "The logged-in account must already be a member of that channel."
                         )
                         return
-                    chat = await client.get_chat(int(forwarded_chat.id))
+                    chat = await _resolve_channel_chat(client, int(forwarded_chat.id))
                 channel_id = resolve_channel_id(chat)
                 db.set_setting("anime_channel", str(channel_id))
                 await message.reply_text(
