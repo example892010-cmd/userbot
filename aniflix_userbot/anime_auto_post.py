@@ -23,10 +23,9 @@ _LANGUAGE_TAGS = {
     "TAMIL", "TAM", "ENGLISH", "ENG", "JAPANESE", "JAP", "HINDI", "HIN",
     "TELUGU", "TEL", "MALAYALAM", "MAL", "KOREAN", "KOR", "DUAL AUDIO", "MULTI AUDIO",
 }
-_QUALITY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])(144|240|360|480|540|576|720|900|1080|1440|2160)p(?![A-Za-z0-9])")
-_SEASON_EPISODE_RE = re.compile(r"(?i)(?<![A-Za-z0-9])S\s*(\d{1,2})\s*E\s*(\d{1,4})(?![A-Za-z0-9])")
-_SEASON_RE = re.compile(r"(?i)(?<![A-Za-z0-9])S\s*(\d{1,2})\b")
-_EPISODE_RE = re.compile(r"(?i)(?<![A-Za-z0-9])(?:EP?|EPISODE)\s*[-_. ]?(\d{1,4})(?![A-Za-z0-9])")
+_QUALITY_RE = re.compile(r"(?i)\b(144|240|360|480|540|576|720|900|1080|1440|2160)p\b")
+_SEASON_RE = re.compile(r"(?i)\bS\s*(\d{1,2})\b")
+_EPISODE_RE = re.compile(r"(?i)\b(?:EP?|EPISODE)\s*[-_. ]?(\d{1,4})\b")
 _USERNAME_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
 
 
@@ -71,16 +70,11 @@ def parse_file_name(filename: str) -> FileNameInfo:
     stem = Path(filename).stem
     extension = Path(filename).suffix.lstrip(".") or "mkv"
     quality_match = _QUALITY_RE.search(stem)
-    combined_match = _SEASON_EPISODE_RE.search(stem)
     season_match = _SEASON_RE.search(stem)
     episode_match = _EPISODE_RE.search(stem)
-    if combined_match:
-        season = combined_match.group(1)
-        episode = combined_match.group(2)
-    else:
-        season = season_match.group(1) if season_match else ""
-        episode = episode_match.group(1) if episode_match else ""
     quality = quality_match.group(0).lower() if quality_match else ""
+    season = season_match.group(1) if season_match else ""
+    episode = episode_match.group(1) if episode_match else ""
 
     audio = ""
     bracket_groups = re.findall(r"\[([^\]]+)\]|\(([^)]+)\)", stem)
@@ -93,18 +87,17 @@ def parse_file_name(filename: str) -> FileNameInfo:
     if not audio:
         # Also recognize common language labels that are not bracketed.
         for language in ("TAMIL", "ENGLISH", "JAPANESE", "HINDI", "TELUGU", "MALAYALAM"):
-            if re.search(rf"(?i)(?<![A-Za-z0-9]){language}(?![A-Za-z0-9])", stem):
+            if re.search(rf"(?i)\b{language}\b", stem):
                 audio = language.title()
                 break
 
     title = _USERNAME_RE.sub(" ", stem)
     title = _QUALITY_RE.sub(" ", title)
-    title = _SEASON_EPISODE_RE.sub(" ", title)
     title = _SEASON_RE.sub(" ", title)
     title = _EPISODE_RE.sub(" ", title)
     title = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", title)
     if audio:
-        title = re.sub(rf"(?i)(?<![A-Za-z0-9]){re.escape(audio)}(?![A-Za-z0-9])", " ", title)
+        title = re.sub(rf"(?i)\b{re.escape(audio)}\b", " ", title)
     title = re.sub(r"[_]+", " ", title)
     title = re.sub(r"\s+", " ", title).strip(" .-_[]()")
     if not title:
@@ -395,7 +388,11 @@ class AnimeAutoPoster:
         if not prompt:
             raise AnimeAutoPostError("Rename Bot did not ask for the new filename after its file handoff.")
 
-        await safe_telegram_call(lambda: self.client.send_message(rename_bot_id, new_filename))
+        await safe_telegram_call(lambda: self.client.send_message(
+            rename_bot_id,
+            new_filename,
+            reply_to_message_id=int(prompt.id),
+        ))
         type_message = prompt if _document_button_position(prompt) is not None else await self._wait_for_bot_message(
             rename_bot_id,
             int(prompt.id) - 1,
