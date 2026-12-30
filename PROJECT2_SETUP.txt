@@ -1,17 +1,17 @@
 ANIFLIX USERBOT - PROJECT 2 PATCH
 =================================
 
-This ZIP contains only the files changed/added for Project 2:
+This ZIP contains only the files changed for Project 2:
   aniflix_userbot/app.py
   aniflix_userbot/anime_auto_post.py
   tests/test_anime_auto_post.py
 
 Merge these files into the ROOT of your existing ANIFLIX Userbot repository.
-Keep your existing Project 1 files, Render settings, and SQLite database.
-Do not replace the whole repository with this ZIP.
+Keep your existing Project 1 files, Render settings, login/session, and SQLite
+database. Do not replace the whole repository with this ZIP.
 
-PROJECT 2 SETUP (run these commands in your userbot's Saved Messages chat)
-----------------------------------------------------------------------------
+PROJECT 2 SETUP (run these commands in Saved Messages)
+------------------------------------------------------
 1) Set the Anime File Channel:
    /setanimechannel -1001234567890
 
@@ -27,37 +27,66 @@ PROJECT 2 SETUP (run these commands in your userbot's Saved Messages chat)
    Use the exact username shown by Telegram. Open its private chat once and
    complete any required start/join checks before running the automation.
 
-3) Set the filename format:
-   /setrenameformat {title} S{season} Ep{episode} [{quality}] [{audio}].{extension}
+3) Set the actual media-file Rename Format:
+   /setrenameformat @ANIFLIXANIMETAMIL -  {title} S{season} Ep{episode} [{quality}] [{audio}].{extension}
 
    Supported placeholders:
    {title}, {season}, {season_number}, {episode}, {quality}, {audio},
    {extension}, {filename}
 
-AUTOMATIC RUN
--------------
-- Forward exactly 3 original files for the SAME anime episode into the
-  configured Anime File Channel. No start command and no /done are required.
-- The three files should carry distinct quality labels such as 480p, 720p,
-  and 1080p in their filenames.
-- After the third file arrives, the userbot starts automatically.
+SMART FILENAME DETECTION
+------------------------
+- Detection is automatic and works offline; no paid AI API key is required.
+- The Rename Format is used only to generate the new media filename sent to
+  the Rename Bot. It is not used to identify the anime or compare batches.
+- Recognizes common forms including S19E408, S19 EP412, [S19 EP412],
+  Season 19 Episode 412, EP412, and 19x412.
+- Normalizes underscore, dot, dash, spaces, uploader @usernames, quality
+  tags, and common audio-language labels.
+- Uses captions and Telegram video dimensions as backup when the filename
+  does not contain all the metadata.
+- If one file is missing a title/season/episode/audio field, the other two
+  files can supply that missing value. Clearly conflicting episode/season
+  numbers or different anime titles are rejected to avoid mixing files.
+
+AUTOMATIC RUN - BATCH 1
+-----------------------
+- Forward exactly 3 original files for the same anime episode into the
+  configured Anime File Channel. No start command and no /done are needed.
+- The parser recognizes different filename layouts for the same episode and
+  ignores the quality difference when matching the 3 files.
 - Each source file is forwarded to the Rename Bot in order.
 - If the Rename Bot returns an intermediate file, the userbot forwards that
-  returned message back to the same Rename Bot, matching the two-step flow
-  shown in the supplied screenshot. If the Rename Bot asks for a filename
-  directly, the userbot handles that direct flow too.
-- The userbot sends the formatted filename and clicks ONLY the Document
-  option. It will never select Video.
+  returned message back to the same Rename Bot. Direct filename-prompt flows
+  are also supported.
+- The userbot replies to the exact filename prompt using the generated
+  Rename Format, then clicks ONLY the Document option. It will never select
+  Video.
 - It waits for the renamed Document before handling the next quality.
 - After all 3 files are renamed, the userbot sends /getlinkauto in the Anime
-  File Channel, then forwards the 3 returned Documents from the Rename Bot's
-  private chat into that channel in the original order.
+  File Channel, then forwards the 3 returned Documents from the Rename Bot
+  private chat into that channel in their original order.
 - Progress and errors are reported in Saved Messages.
+
+BATCH 2
+-------
+- Batch 1 starts automatically when its 3 files arrive in the Anime File
+  Channel.
+- While Batch 1 has files collected or is processing, send /batch2 in that
+  SAME configured Anime File Channel. Do not send /batch2 in Saved Messages.
+- The next 3 original files are collected separately as Batch 2.
+- Batch 1 and Batch 2 have separate file collections and cannot mix files.
+- Both collections can overlap. Since both use the same Rename Bot private
+  chat, the actual rename conversations are safely queued and run one batch
+  at a time so prompts and Document buttons cannot cross between batches.
+- /batch2 is accepted only in the configured Anime File Channel and only
+  while Batch 1 is active or has files waiting in its collection.
 
 PROJECT 1
 ---------
-The existing Saved Messages bypass workflow is preserved, including /done.
+The existing Saved Messages bypass workflow and its commands are preserved.
 Project 2 listens only to media arriving in the configured Anime File Channel.
+The existing File Store bot is not modified.
 
 RENDER
 ------
@@ -66,7 +95,9 @@ Keep your existing Build Command and Start Command unchanged.
 
 TESTING NOTE
 ------------
-The local automated test suite passed. Telegram's live Rename Bot prompts,
-permissions, rate limits, and File Store channel responses still require one
-real test run from your own logged-in account; those cannot be simulated fully
-by unit tests.
+The Project 2 unit tests cover filename parsing, mixed filename layouts,
+metadata fallback, template output, Document-only selection, File Store
+command/forward order, Batch 2 channel scoping, separate batch collection,
+and serialized Rename Bot processing. A live Telegram run is still required
+to verify the exact responses and permissions of your configured Rename Bot
+and File Store bot; unit tests cannot simulate Telegram's live services.
