@@ -11,6 +11,8 @@ from aniflix_userbot.anime_auto_post import (
     build_renamed_filename,
     parse_file_name,
     resolve_channel_id,
+    resolve_batch_file_info,
+    parse_message_file_info,
     validate_rename_format,
 )
 from aniflix_userbot.database import Database
@@ -135,7 +137,7 @@ class AnimeAutoPostTests(unittest.TestCase):
         self.assertEqual(info.season, "1")
         self.assertEqual(info.episode, "4")
         self.assertEqual(info.quality, "480p")
-        self.assertEqual(info.audio, "TAMIL")
+        self.assertEqual(info.audio, "Tamil")
         self.assertEqual(info.extension, "mkv")
 
     def test_three_qualities_share_the_same_episode_key(self):
@@ -146,12 +148,22 @@ class AnimeAutoPostTests(unittest.TestCase):
         ]
         self.assertEqual(len({parse_file_name(name).group_key for name in names}), 1)
 
+    def test_episode_and_season_numbers_ignore_leading_zeroes(self):
+        names = [
+            "Show S01 EP04 480p Tamil.mkv",
+            "Show S1E4 720p Tamil.mkv",
+            "Show Season 1 Episode 004 1080p Tamil.mkv",
+        ]
+        infos = resolve_batch_file_info([parse_file_name(name) for name in names])
+        self.assertEqual({item.season for item in infos}, {"01"})
+        self.assertEqual({item.episode for item in infos}, {"04"})
+
     def test_builds_filename_from_admin_template(self):
         template = "@ANIFLIX - {title} S{season} Ep{episode} [{quality}] [{audio}].{extension}"
         result = build_renamed_filename(
             "Show S1 Ep04 [720p] [TAMIL].mkv", template
         )
-        self.assertEqual(result, "@ANIFLIX - Show S1 Ep04 [720p] [TAMIL].mkv")
+        self.assertEqual(result, "@ANIFLIX - Show S1 Ep04 [720p] [Tamil].mkv")
 
     def test_template_rejects_unknown_placeholders(self):
         with self.assertRaisesRegex(ValueError, "Unknown rename placeholder"):
@@ -160,6 +172,111 @@ class AnimeAutoPostTests(unittest.TestCase):
     def test_template_requires_title_or_filename(self):
         with self.assertRaisesRegex(ValueError, "must include"):
             validate_rename_format("ANIFLIX-{quality}.mkv")
+
+    def test_varied_filename_styles_are_detected_as_same_episode(self):
+        names = [
+            "Naruto_Shippuden_Tamil_S19EP412_Tamil_480p_@Toonworld4all_Tamil.mkv",
+            "@AnimeEmpireTamil - [S19 EP412] Naruto Shippuden [720P] Tamil.mkv",
+            "Naruto Shippuden - Season 19 Episode 412 - 1080p - Tamil.mkv",
+        ]
+        infos = resolve_batch_file_info([parse_file_name(name) for name in names])
+        self.assertEqual({item.title for item in infos}, {"Naruto Shippuden"})
+        self.assertEqual({item.season for item in infos}, {"19"})
+        self.assertEqual({item.episode for item in infos}, {"412"})
+        self.assertEqual({item.quality for item in infos}, {"480p", "720p", "1080p"})
+
+    def test_missing_metadata_is_filled_from_other_batch_files(self):
+        names = [
+            "Naruto Shippuden 480p.mkv",
+            "Naruto Shippuden S19 EP412 720p Tamil.mkv",
+            "Naruto Shippuden S19 EP412 1080p Tamil.mkv",
+        ]
+        infos = resolve_batch_file_info([parse_file_name(name) for name in names])
+        self.assertEqual({item.episode for item in infos}, {"412"})
+        self.assertEqual({item.season for item in infos}, {"19"})
+        self.assertEqual(infos[0].audio, "Tamil")
+
+    def test_caption_and_video_height_can_fill_missing_filename_metadata(self):
+        message = FakeMessage(
+            55,
+            video=SimpleNamespace(file_name="anime_upload.mkv", height=1080),
+            chat_id=-100123,
+        )
+        message.caption = "Naruto Shippuden S19 Episode 412 Tamil"
+        info = parse_message_file_info(message, "anime_upload.mkv")
+        self.assertEqual(info.title, "Naruto Shippuden")
+        self.assertEqual(info.season, "19")
+        self.assertEqual(info.episode, "412")
+        self.assertEqual(info.audio, "Tamil")
+        self.assertEqual(info.quality, "1080p")
+        renamed = build_renamed_filename(
+            "anime_upload.mkv",
+            "{title} S{season} Ep{episode} [{quality}] [{audio}].{extension}",
+            fallback_info=info,
+        )
+        self.assertEqual(renamed, "Naruto Shippuden S19 Ep412 [1080p] [Tamil].mkv")
+
+    def test_rename_format_preserves_intentional_double_space(self):
+        template = "@ANIFLIXANIMETAMIL -  {title} S{season} Ep{episode} [{quality}] [{audio}].{extension}"
+        result = build_renamed_filename("Show S1 Ep4 480p Tamil.mkv", template)
+        self.assertIn(" -  Show", result)
+
+    def test_batch_detection_does_not_match_unrelated_similar_titles(self):
+        names = [
+            "Blue Show S1 EP4 480p.mkv",
+            "Blue Lock S1 EP4 720p.mkv",
+            "Blue Show S1 EP4 1080p.mkv",
+        ]
+        from aniflix_userbot.anime_auto_post import AnimeAutoPostError
+        with self.assertRaisesRegex(AnimeAutoPostError, "different anime titles"):
+            resolve_batch_file_info([parse_file_name(name) for name in names])
+
+    def test_batch_detection_rejects_conflicting_episode_numbers(self):
+        names = [
+            "Naruto Shippuden S19 EP411 480p Tamil.mkv",
+            "Naruto Shippuden S19 EP412 720p Tamil.mkv",
+            "Naruto Shippuden S19 EP412 1080p Tamil.mkv",
+        ]
+        from aniflix_userbot.anime_auto_post import AnimeAutoPostError, resolve_batch_file_info
+        with self.assertRaisesRegex(AnimeAutoPostError, "conflicting episode"):
+            resolve_batch_file_info([parse_file_name(name) for name in names])
+
+    def test_batch2_starts_only_for_configured_channel_and_collects_separately(self):
+        async def run_test():
+            client = FakeClient()
+            with tempfile.TemporaryDirectory() as directory:
+                db = Database(str(Path(directory) / "settings.sqlite3"))
+                db.set_setting("anime_channel", str(client.channel_id))
+                poster = AnimeAutoPoster(client, db, SimpleNamespace(bot_reply_timeout=1))
+                processed = []
+
+                async def record_batch(files, *, batch_id=1):
+                    processed.append((batch_id, [item.id for item in files]))
+
+                poster._run_batch_safely = record_batch
+                rejected = await poster.start_batch2(client.channel_id - 1)
+                self.assertIn("only inside", rejected)
+                no_batch1 = await poster.start_batch2(client.channel_id)
+                self.assertIn("Start Batch 1 first", no_batch1)
+                batch1_partial = [
+                    FakeMessage(i, document=SimpleNamespace(file_name=f"Show S1 Ep4 [{quality}].mkv"), chat_id=client.channel_id)
+                    for i, quality in enumerate(("480p", "720p"), start=1)
+                ]
+                for item in batch1_partial:
+                    await poster.handle_channel_message(item)
+                accepted = await poster.start_batch2(client.channel_id)
+                self.assertIn("Batch 2 collection started", accepted)
+                files = [
+                    FakeMessage(i, document=SimpleNamespace(file_name=f"Show S1 Ep4 [{quality}].mkv"), chat_id=client.channel_id)
+                    for i, quality in enumerate(("480p", "720p", "1080p"), start=10)
+                ]
+                for item in files:
+                    await poster.handle_channel_message(item)
+                await asyncio.sleep(0)
+                self.assertEqual(processed, [(2, [10, 11, 12])])
+                db.close()
+
+        asyncio.run(run_test())
 
     def test_private_channel_id_is_accepted(self):
         chat = SimpleNamespace(id=-10012345, type="ChatType.CHANNEL", username=None)
@@ -220,6 +337,58 @@ class AnimeAutoPostTests(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_batch2_can_collect_while_batch1_runs_but_processing_is_serial(self):
+        async def run_test():
+            client = FakeClient()
+            with tempfile.TemporaryDirectory() as directory:
+                db = Database(str(Path(directory) / "settings.sqlite3"))
+                db.set_setting("anime_channel", str(client.channel_id))
+                poster = AnimeAutoPoster(client, db, SimpleNamespace(bot_reply_timeout=1))
+                first_started = asyncio.Event()
+                release_first = asyncio.Event()
+                started = []
+                active = 0
+                max_active = 0
+
+                async def fake_process(files, *, batch_id=1):
+                    nonlocal active, max_active
+                    active += 1
+                    max_active = max(max_active, active)
+                    started.append(batch_id)
+                    if batch_id == 1:
+                        first_started.set()
+                        await release_first.wait()
+                    active -= 1
+
+                poster._process_batch = fake_process
+                batch1_files = [
+                    FakeMessage(i, document=SimpleNamespace(file_name=f"Show S1 Ep4 [{quality}].mkv"), chat_id=client.channel_id)
+                    for i, quality in enumerate(("480p", "720p", "1080p"), start=1)
+                ]
+                for item in batch1_files:
+                    await poster.handle_channel_message(item)
+                await asyncio.wait_for(first_started.wait(), timeout=1)
+
+                self.assertIn("Batch 2 collection started", await poster.start_batch2(client.channel_id))
+                batch2_files = [
+                    FakeMessage(i, document=SimpleNamespace(file_name=f"Other S2 Ep8 [{quality}].mkv"), chat_id=client.channel_id)
+                    for i, quality in enumerate(("480p", "720p", "1080p"), start=10)
+                ]
+                for item in batch2_files:
+                    await poster.handle_channel_message(item)
+                await asyncio.sleep(0.02)
+                self.assertEqual(started, [1], "Batch 2 must wait for the shared Rename Bot chat")
+
+                release_first.set()
+                tasks = list(poster._tasks)
+                if tasks:
+                    await asyncio.gather(*tasks)
+                self.assertEqual(started, [1, 2])
+                self.assertEqual(max_active, 1)
+                db.close()
+
+        asyncio.run(run_test())
+
     def test_channel_trigger_starts_only_after_three_files_without_command(self):
         async def run_test():
             client = FakeClient()
@@ -229,8 +398,8 @@ class AnimeAutoPostTests(unittest.TestCase):
                 poster = AnimeAutoPoster(client, db, SimpleNamespace(bot_reply_timeout=1))
                 processed = []
 
-                async def record_batch(files):
-                    processed.append([item.id for item in files])
+                async def record_batch(files, *, batch_id=1):
+                    processed.append((batch_id, [item.id for item in files]))
 
                 poster._run_batch_safely = record_batch
                 messages = [
@@ -243,7 +412,7 @@ class AnimeAutoPostTests(unittest.TestCase):
                 self.assertEqual(processed, [])
                 await poster.handle_channel_message(messages[2])
                 await asyncio.sleep(0)
-                self.assertEqual(processed, [[1, 2, 3]])
+                self.assertEqual(processed, [(1, [1, 2, 3])])
                 db.close()
 
         asyncio.run(run_test())
